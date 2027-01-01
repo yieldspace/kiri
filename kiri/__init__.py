@@ -9,7 +9,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, Tuple
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 _LAZY_SUBMODULES = frozenset({"runtime", "optimizer", "kernels"})
 

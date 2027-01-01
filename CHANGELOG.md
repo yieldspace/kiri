@@ -2,6 +2,21 @@
 
 All notable changes to **KIRI** will be documented in this file.
 
+## [0.9.0] - 2027-01-01
+
+### Breaking Changes
+
+- **Canonical Quantization Mode Names**: Unified `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit` as the default **Col-Trellis** modes for `nn.Linear` (embeddings, `cross_residual`, and the C++23 CLI remain E8), added explicit `e8-1bit`..`e8-3bit` for `nn.Linear`, and removed all legacy aliases (`trellis_1p0`..`trellis_3p0`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`, etc., which now raise `ValueError`).
+
+### Added
+
+- **2D Sensitivity-Driven Mixed-Rate Allocation (`kiri/rate_alloc.py`)**:
+  - Added `linear_mode_bytes`, `collect_output_fisher` (`kl_gn` / `mse_gn` / `loss` via Hutchinson Rademacher probes), `allocate_trellis_rates` (`analytical` / `empirical` Lagrangian + swap repair), and `TrellisAllocationReport`, wired into `Recipe.quantize`.
+  - On 421M `laya-typed-decisions` at identical byte budget (`62.79 MB` bulk), `kl_gn` Fisher mixed-rate allocation cuts held-out KL by **`-28.7%`** (`0.03657 → 0.02608`) and Brier by **`-30.3%`** (`0.02023 → 0.01410`).
+- **Trellis Low-Rank Residual (`kiri/lrq.py`, `kiri/kit.py`)**: Added `TrellisVQSpec` support in `LRQLinear` and wired `lrq_rank` / `lrq_bits` into `quantize_model`, `quantize_blocks_asymmetric`, and `Recipe.quantize`.
+- **C++23 `engine/` `SharedFwhtPass` for `trellis_linear`**: Hoists `shared_fwht` across sibling `e8_linear` and `trellis_linear` ops (skipping CSR sparse-outlier ops) and registers `trellis_linear` in `kiri_op_registry.hpp`.
+- **Skill & Tests/Benchmarks**: Updated `skills/kiri-optimize/` (`SKILL.md`, `flags_and_levers.md`, `verification_and_runtime.md`) and added `tests/test_trellis_allocator.py`, `benchmarks/bench_trellis_mixed_rate.py`, and `benchmarks/bench_trellis_lrq.py`.
+
 ## [0.8.0] - 2027-01-01
 
 ### Added
