@@ -66,6 +66,7 @@ __all__ = [
     # Core fluent builder & embedding
     "Recipe",
     "SeedVQEmbedding",
+    "ZipfMixedEmbedding",
     # Export & adapter framework
     "GraphFn",
     "GraphFunction",
@@ -95,9 +96,12 @@ __all__ = [
     "build_model",
     # Quantization, Cross-Residual, Polish, Diagnostics
     "collect_grams",
+    "collect_token_counts",
     "cholesky_from_gram",
     "quantize_model",
+    "quantize_blocks_asymmetric",
     "apply_cross_residual",
+    "refine_trellis_codes",
     "polish_model",
     "hf_mr_stft_loss",
     "compute_jacobian_metric",
@@ -472,6 +476,246 @@ class SeedVQEmbedding(nn.Module):
         return w_uniq[inv].reshape(*orig_shape, self.embedding_dim)
 
 
+_ZIPF_EMB_PRESETS: Dict[str, Tuple[str, str]] = {
+    "zipf_4_1": ("4bit", "1bit"),
+    "zipf_4_1.5": ("4bit", "1.5bit"),
+    "zipf_2.5_1": ("2.5bit", "1bit"),
+    "zipf_2.5_1.5": ("2.5bit", "1.5bit"),
+}
+
+
+class ZipfMixedEmbedding(nn.Module):
+    """Frequency-adaptive mixed-precision embedding (hot vocab high-bit, cold tail low-bit).
+
+    Maps token ID `t` via `int32` buffer `row_map[num_embeddings]`:
+      - `row_map[t] >= 0` -> `hot_emb[row_map[t]]`
+      - `row_map[t] <  0` -> `cold_emb[~row_map[t]]`
+    """
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        hot_emb: nn.Module,
+        cold_emb: nn.Module,
+        row_map: torch.Tensor,
+        *,
+        hot_mode: str = "4bit",
+        cold_mode: str = "1bit",
+        padding_idx: Optional[int] = None,
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.hot_emb = hot_emb
+        self.cold_emb = cold_emb
+        self.hot_mode = str(hot_mode)
+        self.cold_mode = str(cold_mode)
+        self.padding_idx = padding_idx
+        self.register_buffer("row_map", row_map.detach().to(torch.int32).contiguous())
+
+    @classmethod
+    @torch.no_grad()
+    def _encode_sub_embedding(
+        cls,
+        weight: torch.Tensor,
+        mode: str,
+        *,
+        group_size: int,
+        fwht_block_size: int,
+        scale_quant: str,
+        salt_str: str,
+        padding_idx: Optional[int],
+        dev: torch.device,
+    ) -> nn.Module:
+        v_sub, d = int(weight.shape[0]), int(weight.shape[1])
+        m = mode.strip().lower()
+        if m in ("4bit", "8bit", "w4", "w8", "w4_g64", "w4_g128"):
+            bits = 8 if m in ("8bit", "w8") else 4
+            gs = 128 if m == "w4_g128" else int(group_size)
+            gs = gs if (d % gs == 0 and d >= gs) else d
+            spec_q = QuantSpec(bits=bits, group_size=gs, symmetric=True, scale_bits=16, mse_scale_search=True)
+            q_parts, s_parts = [], []
+            for r0 in range(0, v_sub, 16384):
+                r1 = min(v_sub, r0 + 16384)
+                res = quantize_groupwise_rtn(weight[r0:r1].to(device=dev, dtype=torch.float32), spec_q)
+                packed = pack_int4(res.q_int, symmetric=True) if bits == 4 else res.q_int.to(torch.int8)
+                q_parts.append(packed.cpu())
+                s_parts.append(res.scales.to(torch.float16).cpu())
+            emb_kw: Dict[str, Any] = {
+                "padding_idx": padding_idx,
+                "scales": torch.cat(s_parts, dim=0).to(dev).contiguous(),
+                "bits": bits,
+                "group_size": gs,
+            }
+            if bits == 4:
+                emb_kw["qweight_packed"] = torch.cat(q_parts, dim=0).to(dev).contiguous()
+            else:
+                emb_kw["qweight"] = torch.cat(q_parts, dim=0).to(dev).contiguous()
+            return QuantizedEmbedding(v_sub, d, **emb_kw).to(dev)
+        spec = _make_e8_spec(
+            m,
+            group_size=group_size,
+            fwht_block_size=fwht_block_size,
+            scale_quant=scale_quant,
+            in_features=d,
+            salt_str=salt_str,
+        )
+        tmp = nn.Embedding(v_sub, d)
+        tmp.weight.data.copy_(weight.detach().to(dtype=tmp.weight.dtype))
+        return SeedVQEmbedding.from_embedding(tmp, spec, device=dev)
+
+    @classmethod
+    @torch.no_grad()
+    def from_embedding(
+        cls,
+        emb: nn.Embedding,
+        *,
+        hot_k: int = 4096,
+        hot_mode: str = "4bit",
+        cold_mode: str = "1bit",
+        token_counts: Optional[torch.Tensor] = None,
+        hot_ids: Optional[Sequence[int]] = None,
+        group_size: int = 64,
+        fwht_block_size: int = 128,
+        scale_quant: str = "uint8_row",
+        salt_str: str = "zipf_emb",
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> "ZipfMixedEmbedding":
+        w = emb.weight.detach()
+        v_sz, d = int(w.shape[0]), int(w.shape[1])
+        dev = device if device is not None else w.device
+        dev = torch.device(dev)
+        k = max(1, min(v_sz - 1, int(hot_k))) if v_sz > 1 else v_sz
+
+        if hot_ids is not None:
+            chosen = [int(i) for i in hot_ids if 0 <= int(i) < v_sz]
+            seen = set(chosen)
+            for i in range(v_sz):
+                if len(chosen) >= k:
+                    break
+                if i not in seen:
+                    chosen.append(i)
+                    seen.add(i)
+            hot_idx = torch.tensor(chosen[:k], dtype=torch.long)
+        elif token_counts is not None:
+            cnt = token_counts.detach().cpu().to(torch.float64).reshape(-1)
+            if cnt.numel() < v_sz:
+                padded = torch.zeros(v_sz, dtype=torch.float64)
+                padded[: cnt.numel()] = cnt
+                cnt = padded
+            # Tie-break by lower token ID (BPE merge frequency prior)
+            tie = -torch.arange(v_sz, dtype=torch.float64) * 1e-9
+            hot_idx = torch.argsort(cnt[:v_sz] + tie, descending=True)[:k]
+        else:
+            hot_idx = torch.arange(k, dtype=torch.long)
+
+        hot_mask = torch.zeros(v_sz, dtype=torch.bool)
+        hot_mask[hot_idx] = True
+        hot_idx = torch.nonzero(hot_mask, as_tuple=False).reshape(-1)
+        cold_idx = torch.nonzero(~hot_mask, as_tuple=False).reshape(-1)
+
+        row_map = torch.empty(v_sz, dtype=torch.int32)
+        row_map[hot_idx] = torch.arange(hot_idx.numel(), dtype=torch.int32)
+        row_map[cold_idx] = ~torch.arange(cold_idx.numel(), dtype=torch.int32)
+
+        hot_emb = cls._encode_sub_embedding(
+            w[hot_idx],
+            hot_mode,
+            group_size=group_size,
+            fwht_block_size=fwht_block_size,
+            scale_quant=scale_quant,
+            salt_str=f"{salt_str}_hot",
+            padding_idx=None,
+            dev=dev,
+        )
+        cold_emb = cls._encode_sub_embedding(
+            w[cold_idx],
+            cold_mode,
+            group_size=group_size,
+            fwht_block_size=fwht_block_size,
+            scale_quant=scale_quant,
+            salt_str=f"{salt_str}_cold",
+            padding_idx=None,
+            dev=dev,
+        )
+        return cls(
+            v_sz,
+            d,
+            hot_emb,
+            cold_emb,
+            row_map.to(dev),
+            hot_mode=hot_mode,
+            cold_mode=cold_mode,
+            padding_idx=emb.padding_idx,
+        )
+
+    def physical_bytes(self) -> int:
+        seen = set()
+        total = 0
+        for t in list(self.parameters()) + list(self.buffers()):
+            ptr = t.untyped_storage().data_ptr()
+            if ptr in seen:
+                continue
+            seen.add(ptr)
+            total += int(t.numel()) * int(t.element_size())
+        return total
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        orig_shape = input_ids.shape
+        flat = input_ids.reshape(-1).long().clamp(0, self.num_embeddings - 1)
+        mapped = self.row_map[flat].long()
+        is_hot = mapped >= 0
+        out = torch.empty((flat.numel(), self.embedding_dim), dtype=torch.float32, device=input_ids.device)
+        if bool(is_hot.any()):
+            out[is_hot] = self.hot_emb(mapped[is_hot]).to(dtype=torch.float32, device=input_ids.device)
+        is_cold = ~is_hot
+        if bool(is_cold.any()):
+            out[is_cold] = self.cold_emb(~mapped[is_cold]).to(dtype=torch.float32, device=input_ids.device)
+        return out.reshape(*orig_shape, self.embedding_dim)
+
+    def dequantize_weight(self, dtype: torch.dtype = torch.float32, device: Optional[torch.device] = None) -> torch.Tensor:
+        idx = torch.arange(self.num_embeddings, dtype=torch.long, device=self.row_map.device)
+        w = self.forward(idx)
+        return w.to(device=device if device is not None else w.device, dtype=dtype)
+
+
+@torch.no_grad()
+def collect_token_counts(
+    model: nn.Module,
+    run_calib_fn: Callable[[nn.Module], Any],
+) -> Dict[str, torch.Tensor]:
+    """Collect per-`nn.Embedding` token frequency histograms from a calibration pass."""
+    counts: Dict[str, torch.Tensor] = {}
+    hooks = []
+
+    def _make_hook(path: str, v_sz: int):
+        def _hook(_mod, inp, _out):
+            if not inp or not isinstance(inp[0], torch.Tensor):
+                return
+            ids = inp[0].detach().reshape(-1).long()
+            ids = ids[(ids >= 0) & (ids < v_sz)].cpu()
+            if ids.numel() == 0:
+                return
+            bc = torch.bincount(ids, minlength=v_sz)
+            if path not in counts:
+                counts[path] = bc
+            else:
+                counts[path].add_(bc)
+
+        return _hook
+
+    for path, mod in model.named_modules():
+        if isinstance(mod, nn.Embedding) and path:
+            hooks.append(mod.register_forward_hook(_make_hook(path, int(mod.num_embeddings))))
+    try:
+        run_calib_fn(model)
+    finally:
+        for h in hooks:
+            h.remove()
+    return counts
+
+
 def prepare_for_export(model: nn.Module, *, use_fused_kernels: bool = False) -> nn.Module:
     """Move a PyTorch module to CPU eval mode and normalize FP16 dense weights for tracing."""
     cpu_model = model.to("cpu").eval()
@@ -717,6 +961,20 @@ def _infer_device(model: nn.Module, explicit: Optional[Union[str, torch.device]]
     return torch.device("cpu")
 
 
+_CANON_TRELLIS_MODE: Dict[str, str] = {
+    "trellis_1p0": "trellis_1p0",
+    "t1bit": "trellis_1p0",
+    "trellis_1p5": "trellis_1p5",
+    "t1.5bit": "trellis_1p5",
+    "trellis_2p0": "trellis_2p0",
+    "t2bit": "trellis_2p0",
+    "trellis_2p5": "trellis_2p5",
+    "t2.5bit": "trellis_2p5",
+    "trellis_3p0": "trellis_3p0",
+    "t3bit": "trellis_3p0",
+}
+
+
 def _make_e8_spec(
     mode: str,
     *,
@@ -825,17 +1083,25 @@ def quantize_model(
     default: str = "2.5bit",
     rules: Optional[Mapping[str, str]] = None,
     grams: Optional[Mapping[str, torch.Tensor]] = None,
+    token_counts: Optional[Mapping[str, torch.Tensor]] = None,
+    zipf_hot_k: int = 4096,
     group_size: int = 64,
     fwht_block_size: int = 128,
     scale_quant: str = "uint8_row",
     ecvq_lambda: float = 0.0,
     min_in_features: int = 16,
     device: Optional[Union[str, torch.device]] = None,
+    trellis_L: int = 12,
+    trellis_codebook: str = "ih4",
+    trellis_tile_n: int = 256,
+    sparse_outlier_frac: float = 0.0,
 ) -> Dict[str, int]:
     """Quantize `nn.Linear` and `nn.Embedding` modules in-place using glob rules.
 
     Supported modes: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit`, `4bit`, `8bit`,
-    `fp16`, `keep`. Group width for `4bit`/`8bit` uses `group_size` (default `64`).
+    `trellis_1p0`/`t1bit`, `trellis_1p5`/`t1.5bit`, `trellis_2p0`/`t2bit`,
+    `trellis_2p5`/`t2.5bit`, `trellis_3p0`/`t3bit`,
+    `zipf_4_1`, `zipf_4_1.5`, `zipf_2.5_1`, `zipf_2.5_1.5` (embeddings), `fp16`, `keep`.
     """
     dev = _infer_device(model, device)
     targets = [(name, mod) for name, mod in list(model.named_modules()) if isinstance(mod, (nn.Linear, nn.Embedding))]
@@ -853,7 +1119,23 @@ def quantize_model(
             if d < min_in_features or d % 8 != 0:
                 counts["skipped"] += 1
                 continue
-            if is_int_q:
+            if mode in _ZIPF_EMB_PRESETS:
+                h_mode, c_mode = _ZIPF_EMB_PRESETS[mode]
+                tc = token_counts.get(path) if token_counts else None
+                z_emb = ZipfMixedEmbedding.from_embedding(
+                    mod,
+                    hot_k=zipf_hot_k,
+                    hot_mode=h_mode,
+                    cold_mode=c_mode,
+                    token_counts=tc,
+                    group_size=group_size,
+                    fwht_block_size=fwht_block_size,
+                    scale_quant=scale_quant,
+                    salt_str=f"zipf_{path}",
+                    device=dev,
+                )
+                set_module_by_path(model, path, z_emb)
+            elif is_int_q:
                 bits = 8 if mode in ("8bit", "w8") else 4
                 gs = 128 if mode == "w4_g128" else int(group_size)
                 gs = gs if (d % gs == 0 and d >= gs) else d
@@ -921,6 +1203,35 @@ def quantize_model(
                 bias=mod.bias,
             ).to(dev)
             set_module_by_path(model, path, q_mod)
+        elif mode in _CANON_TRELLIS_MODE:
+            from kiri.trellis_vq import TrellisVQLinear, make_trellis_spec
+
+            t_mode = _CANON_TRELLIS_MODE[mode]
+            fbs = int(fwht_block_size)
+            while fbs >= 8 and (in_f % fbs != 0):
+                fbs //= 2
+            use_fwht = (fbs >= 8) and (in_f % fbs == 0)
+            spec_t = make_trellis_spec(
+                t_mode,
+                L=int(trellis_L),
+                codebook_mode=str(trellis_codebook),
+                group_size=int(group_size),
+                scale_quant=str(scale_quant),
+                use_fwht=use_fwht,
+                fwht_block_size=fbs if use_fwht else 0,
+                tile_n=int(trellis_tile_n),
+                act_order=True,
+                sparse_outlier_frac=float(sparse_outlier_frac),
+            )
+            if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
+                cov_d = cov.to(device="cpu", dtype=torch.float64)
+                L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
+                t_mod, _ = TrellisVQLinear.from_linear(
+                    mod, spec_t, L_gram=L_t, gram_raw=cov_d, scale_refit_sweeps=2, rtn_guard=False
+                )
+            else:
+                t_mod, _ = TrellisVQLinear.from_linear(mod, spec_t, scale_refit_sweeps=2, rtn_guard=False)
+            set_module_by_path(model, path, t_mod)
         else:
             spec = _make_e8_spec(
                 mode,
@@ -944,6 +1255,341 @@ def quantize_model(
 
 
 @torch.no_grad()
+def _clone_arg_tree(obj: Any) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().clone()
+    if isinstance(obj, tuple):
+        return tuple(_clone_arg_tree(v) for v in obj)
+    if isinstance(obj, list):
+        return [_clone_arg_tree(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _clone_arg_tree(v) for k, v in obj.items()}
+    return obj
+
+
+def _extract_primary_tensor(obj: Any) -> Optional[torch.Tensor]:
+    if isinstance(obj, torch.Tensor):
+        return obj
+    if isinstance(obj, (tuple, list)) and obj and isinstance(obj[0], torch.Tensor):
+        return obj[0]
+    if isinstance(obj, dict):
+        for k in ("hidden_states", "x", "inp"):
+            if k in obj and isinstance(obj[k], torch.Tensor):
+                return obj[k]
+    return None
+
+
+def _replace_primary_tensor(args: tuple, kwargs: dict, new_h: torch.Tensor) -> Tuple[tuple, dict]:
+    if args and isinstance(args[0], torch.Tensor):
+        return (new_h,) + tuple(args[1:]), dict(kwargs)
+    for k in ("hidden_states", "x", "inp"):
+        if k in kwargs and isinstance(kwargs[k], torch.Tensor):
+            kw = dict(kwargs)
+            kw[k] = new_h
+            return tuple(args), kw
+    return tuple(args), dict(kwargs)
+
+
+def _quantize_single_linear(
+    mod: nn.Linear,
+    path: str,
+    mode: str,
+    w_target: torch.Tensor,
+    L_gram: Optional[torch.Tensor],
+    gram_raw: Optional[torch.Tensor],
+    *,
+    group_size: int,
+    fwht_block_size: int,
+    scale_quant: str,
+    ecvq_lambda: float,
+    trellis_L: int,
+    trellis_codebook: str,
+    trellis_tile_n: int,
+    sparse_outlier_frac: float,
+    dev: torch.device,
+) -> nn.Module:
+    in_f, out_f = int(mod.in_features), int(mod.out_features)
+    if mode in ("4bit", "8bit", "w4", "w8", "w4_g64", "w4_g128"):
+        bits = 8 if mode in ("8bit", "w8") else 4
+        gs = 128 if mode == "w4_g128" else int(group_size)
+        gs = gs if (in_f % gs == 0 and in_f >= gs) else in_f
+        spec_q = QuantSpec(bits=bits, group_size=gs, symmetric=True, scale_bits=16, mse_scale_search=True)
+        if L_gram is not None and L_gram.shape[0] == in_f and torch.isfinite(L_gram).all():
+            res_q = reverse_cholesky_obq(
+                w_target.to(device=dev, dtype=torch.float32),
+                L_gram.to(device=dev, dtype=torch.float32),
+                spec_q,
+                gram_raw=gram_raw.to(device=dev, dtype=torch.float32) if gram_raw is not None else None,
+                scale_refit_sweeps=2,
+            )
+        else:
+            res_q = quantize_groupwise_rtn(w_target.to(device=dev, dtype=torch.float32), spec_q)
+        return QuantizedLinear(
+            in_f, out_f, spec_q, q_int=res_q.q_int, scales=res_q.scales, zeros=res_q.zeros, bias=mod.bias
+        ).to(dev)
+    if mode in _CANON_TRELLIS_MODE:
+        from kiri.trellis_vq import TrellisVQLinear, make_trellis_spec
+
+        t_mode = _CANON_TRELLIS_MODE[mode]
+        fbs = int(fwht_block_size)
+        while fbs >= 8 and (in_f % fbs != 0):
+            fbs //= 2
+        use_fwht = (fbs >= 8) and (in_f % fbs == 0)
+        spec_t = make_trellis_spec(
+            t_mode,
+            L=int(trellis_L),
+            codebook_mode=str(trellis_codebook),
+            group_size=int(group_size),
+            scale_quant=str(scale_quant),
+            use_fwht=use_fwht,
+            fwht_block_size=fbs if use_fwht else 0,
+            tile_n=int(trellis_tile_n),
+            act_order=True,
+            sparse_outlier_frac=float(sparse_outlier_frac),
+        )
+        t_mod, _ = TrellisVQLinear.from_linear(
+            mod,
+            spec_t,
+            weight_override=w_target,
+            L_gram=L_gram.to(device="cpu", dtype=torch.float64) if L_gram is not None else None,
+            gram_raw=gram_raw.to(device="cpu", dtype=torch.float64) if gram_raw is not None else None,
+            scale_refit_sweeps=2,
+            rtn_guard=False,
+        )
+        return t_mod
+    spec = _make_e8_spec(
+        mode,
+        group_size=group_size,
+        fwht_block_size=fwht_block_size,
+        scale_quant=scale_quant,
+        ecvq_lambda=ecvq_lambda,
+        in_features=in_f,
+        salt_str=path,
+    )
+    res = encode_seed_vq_block_obq(
+        w_target.to(device=dev, dtype=torch.float32),
+        spec,
+        L_gram=L_gram.to(device=dev, dtype=torch.float32) if L_gram is not None else None,
+        gram_raw=gram_raw.to(device=dev, dtype=torch.float32) if gram_raw is not None else None,
+        scale_refit_sweeps=2,
+    )
+    return SeedVQLinear.from_encode_result(res, in_f, out_f, spec, bias=mod.bias).to(dev)
+
+
+@torch.no_grad()
+def quantize_blocks_asymmetric(
+    model: nn.Module,
+    blocks_attr: str,
+    run_calib_fn: Callable[[nn.Module], Any],
+    *,
+    default: str = "trellis_1p5",
+    rules: Optional[Mapping[str, str]] = None,
+    damp_rel: float = 0.01,
+    intra_block: bool = True,
+    max_rows_per_step: int = 8192,
+    group_size: int = 64,
+    fwht_block_size: int = 128,
+    scale_quant: str = "uint8_row",
+    ecvq_lambda: float = 0.0,
+    min_in_features: int = 16,
+    trellis_L: int = 12,
+    trellis_codebook: str = "ih4",
+    trellis_tile_n: int = 256,
+    sparse_outlier_frac: float = 0.0,
+    device: Optional[Union[str, torch.device]] = None,
+) -> Dict[str, int]:
+    """Generic Sequential Asymmetric (Error-Absorbing / GPTAQ-style) OBQ over a block stack.
+
+    Captures exact per-block `(args, kwargs)` templates via a single teacher calibration pass
+    (preserving per-layer attention masks, RoPE, etc.), then quantizes blocks `0..L-1` in
+    lockstep `(X_teacher, X_student)` using closed-form `compute_asymmetric_target`.
+    """
+    from kiri.trellis_vq import compute_asymmetric_target
+
+    dev = _infer_device(model, device)
+    blocks = get_module_by_path(model, blocks_attr)
+    n_blocks = len(blocks)
+    if n_blocks == 0:
+        return {"linear": 0, "skipped": 0}
+
+    block_templates: List[List[Tuple[tuple, dict]]] = [[] for _ in range(n_blocks)]
+    pre_hooks = []
+    for i, blk in enumerate(blocks):
+        def _make_pre(bi: int):
+            def _pre(_mod, args, kwargs):
+                block_templates[bi].append((_clone_arg_tree(args), _clone_arg_tree(kwargs)))
+            return _pre
+        pre_hooks.append(blk.register_forward_pre_hook(_make_pre(i), with_kwargs=True))
+
+    was_training = model.training
+    model.eval()
+    try:
+        run_calib_fn(model)
+    finally:
+        for h in pre_hooks:
+            h.remove()
+
+    n_batches = len(block_templates[0])
+    if n_batches == 0:
+        raise RuntimeError(f"quantize_blocks_asymmetric: no calibration batches reached '{blocks_attr}.0'")
+
+    student_h: List[Optional[torch.Tensor]] = [
+        _extract_primary_tensor(a) if _extract_primary_tensor(a) is not None else _extract_primary_tensor(kw)
+        for a, kw in block_templates[0]
+    ]
+    counts = {"linear": 0, "skipped": 0}
+
+    def _subsample_2d(t: torch.Tensor) -> torch.Tensor:
+        x = t.detach().reshape(-1, t.shape[-1]).to(dtype=torch.float64, device="cpu")
+        if max_rows_per_step > 0 and x.shape[0] > max_rows_per_step:
+            step = max(1, x.shape[0] // max_rows_per_step)
+            x = x[::step]
+        return x
+
+    for bi in range(n_blocks):
+        blk = blocks[bi]
+        prefix = f"{blocks_attr}.{bi}"
+        lin_map: Dict[str, nn.Linear] = {}
+        for sub, m in list(blk.named_modules()):
+            if isinstance(m, nn.Linear) and int(m.in_features) >= min_in_features:
+                full = f"{prefix}.{sub}" if sub else prefix
+                mode = _match_rule(full, default, rules).strip().lower()
+                if mode in ("keep", "fp32", "fp16", "none", ""):
+                    counts["skipped"] += 1
+                    continue
+                lin_map[sub] = m
+
+        if not lin_map:
+            next_h: List[Optional[torch.Tensor]] = []
+            for b_idx in range(n_batches):
+                args, kwargs = block_templates[bi][b_idx]
+                if student_h[b_idx] is not None:
+                    args, kwargs = _replace_primary_tensor(args, kwargs, student_h[b_idx])
+                out = blk(*args, **kwargs)
+                pt = _extract_primary_tensor(out)
+                next_h.append(pt.detach().clone() if pt is not None else None)
+            student_h = next_h
+            continue
+
+        # 1. Capture teacher inputs X_t and firing order / shared-input groups
+        x_teacher: Dict[str, List[torch.Tensor]] = {sub: [] for sub in lin_map}
+        firing_groups: List[List[str]] = []
+        seen_order: Dict[int, List[str]] = {}
+        t_hooks = []
+        for sub, m in lin_map.items():
+            def _make_th(s: str):
+                def _th(_m, inp, _out):
+                    if not inp or not isinstance(inp[0], torch.Tensor):
+                        return
+                    x_teacher[s].append(_subsample_2d(inp[0]))
+                    if len(x_teacher[s]) == 1 and intra_block:
+                        ptr = inp[0].data_ptr()
+                        if ptr not in seen_order:
+                            grp: List[str] = []
+                            seen_order[ptr] = grp
+                            firing_groups.append(grp)
+                        seen_order[ptr].append(s)
+                return _th
+            t_hooks.append(m.register_forward_hook(_make_th(sub)))
+        try:
+            for b_idx in range(n_batches):
+                args, kwargs = block_templates[bi][b_idx]
+                blk(*args, **kwargs)
+        finally:
+            for h in t_hooks:
+                h.remove()
+
+        if not intra_block or not firing_groups:
+            firing_groups = [list(lin_map.keys())]
+
+        # 2. Quantize each group using lockstep (X_t, X_s) Asymmetric OBQ
+        for grp_subs in firing_groups:
+            active_subs = [s for s in grp_subs if x_teacher.get(s)]
+            if not active_subs:
+                continue
+            x_student: Dict[str, List[torch.Tensor]] = {s: [] for s in active_subs}
+            s_hooks = []
+            for s in active_subs:
+                mod_s = get_module_by_path(blk, s)
+                def _make_sh(sn: str):
+                    def _sh(_m, inp, _out):
+                        if inp and isinstance(inp[0], torch.Tensor):
+                            x_student[sn].append(_subsample_2d(inp[0]))
+                    return _sh
+                s_hooks.append(mod_s.register_forward_hook(_make_sh(s)))
+            try:
+                for b_idx in range(n_batches):
+                    args, kwargs = block_templates[bi][b_idx]
+                    if student_h[b_idx] is not None:
+                        args, kwargs = _replace_primary_tensor(args, kwargs, student_h[b_idx])
+                    blk(*args, **kwargs)
+            finally:
+                for h in s_hooks:
+                    h.remove()
+
+            for s in active_subs:
+                mod_s = lin_map[s]
+                full = f"{prefix}.{s}" if s else prefix
+                mode = _match_rule(full, default, rules).strip().lower()
+                xt_list = x_teacher[s]
+                xs_list = x_student[s]
+                if xs_list and len(xs_list) == len(xt_list):
+                    xt = torch.cat(xt_list, dim=0)
+                    xs = torch.cat(xs_list, dim=0)
+                    if xt.shape[0] == xs.shape[0] and xt.shape[0] > 0:
+                        n_tok = float(xs.shape[0])
+                        g_hat = (xs.T @ xs) / n_tok
+                        c_mat = (xt.T @ xs) / n_tok
+                        w_star, L_hat = compute_asymmetric_target(
+                            mod_s.weight.detach().to(device="cpu", dtype=torch.float64),
+                            g_hat,
+                            c_mat,
+                            damp_rel=damp_rel,
+                        )
+                    else:
+                        g_hat, L_hat = None, None
+                        w_star = mod_s.weight.detach().to(device="cpu", dtype=torch.float64)
+                else:
+                    g_hat, L_hat = None, None
+                    w_star = mod_s.weight.detach().to(device="cpu", dtype=torch.float64)
+
+                q_mod = _quantize_single_linear(
+                    mod_s,
+                    full,
+                    mode,
+                    w_star,
+                    L_hat,
+                    g_hat,
+                    group_size=group_size,
+                    fwht_block_size=fwht_block_size,
+                    scale_quant=scale_quant,
+                    ecvq_lambda=ecvq_lambda,
+                    trellis_L=trellis_L,
+                    trellis_codebook=trellis_codebook,
+                    trellis_tile_n=trellis_tile_n,
+                    sparse_outlier_frac=sparse_outlier_frac,
+                    dev=dev,
+                )
+                set_module_by_path(blk, s, q_mod)
+                counts["linear"] += 1
+
+        # 3. Propagate student hidden states through the fully-quantized block
+        next_h = []
+        for b_idx in range(n_batches):
+            args, kwargs = block_templates[bi][b_idx]
+            if student_h[b_idx] is not None:
+                args, kwargs = _replace_primary_tensor(args, kwargs, student_h[b_idx])
+            out = blk(*args, **kwargs)
+            pt = _extract_primary_tensor(out)
+            next_h.append(pt.detach().clone() if pt is not None else None)
+        student_h = next_h
+        block_templates[bi].clear()
+
+    if was_training:
+        model.train()
+    return counts
+
+
 def apply_cross_residual(
     target_module: nn.Module,
     base_module: nn.Module,
@@ -1035,6 +1681,10 @@ def apply_cross_residual(
     return counts
 
 
+def _is_trellis_linear(m: nn.Module) -> bool:
+    return m.__class__.__name__ == "TrellisVQLinear"
+
+
 def polish_model(
     module: nn.Module,
     step_loss_fn: Callable[[int], torch.Tensor],
@@ -1051,6 +1701,7 @@ def polish_model(
     """Validation-guarded Frozen-Code + LSQ scale + CrossResidual `alpha` + tiny-param polish.
 
     Guaranteed monotonic: restores the exact best validation snapshot (never worse than init).
+    Supports `QuantizedLinear`, `SeedVQLinear`, and `TrellisVQLinear`.
     """
     if steps <= 0:
         return 0.0, 0.0
@@ -1065,7 +1716,10 @@ def polish_model(
 
     for _name, m in module.named_modules():
         cls_name = m.__class__.__name__
-        if isinstance(m, (nn.Embedding, QuantizedEmbedding, SeedVQEmbedding)) or cls_name == "CrossResidualEmbedding":
+        if (
+            isinstance(m, (nn.Embedding, QuantizedEmbedding, SeedVQEmbedding, ZipfMixedEmbedding))
+            or cls_name == "CrossResidualEmbedding"
+        ):
             if cls_name == "CrossResidualEmbedding" and isinstance(getattr(m, "alpha", None), nn.Parameter):
                 a = m.alpha
                 if id(a) not in seen:
@@ -1075,8 +1729,8 @@ def polish_model(
                     seen.add(id(a))
             continue
 
-        if isinstance(m, (SeedVQLinear, QuantizedLinear)):
-            scale_attr = "_polish_scales" if isinstance(m, SeedVQLinear) else "_qat_scales"
+        if isinstance(m, (SeedVQLinear, QuantizedLinear)) or _is_trellis_linear(m):
+            scale_attr = "_polish_scales" if (isinstance(m, SeedVQLinear) or _is_trellis_linear(m)) else "_qat_scales"
             sc = getattr(m, scale_attr, None)
             if isinstance(sc, nn.Parameter) and id(sc) not in seen:
                 sc.requires_grad_(True)
@@ -1084,7 +1738,7 @@ def polish_model(
                 param_groups.append({"params": [sc], "lr": lr * scale_lr_mult * med})
                 trainable.append(sc)
                 seen.add(id(sc))
-            if m.bias is not None and id(m.bias) not in seen:
+            if getattr(m, "bias", None) is not None and isinstance(m.bias, nn.Parameter) and id(m.bias) not in seen:
                 m.bias.requires_grad_(True)
                 param_groups.append({"params": [m.bias], "lr": lr})
                 trainable.append(m.bias)
@@ -1149,6 +1803,150 @@ def polish_model(
     for p in module.parameters():
         p.requires_grad_(False)
     finalize_qat_ste(module)
+    return val_init, best_val
+
+
+def refine_trellis_codes(
+    module: nn.Module,
+    step_loss_fn: Callable[[int], torch.Tensor],
+    val_loss_fn: Callable[[], float],
+    *,
+    grams: Optional[Mapping[str, torch.Tensor]] = None,
+    rounds: int = 2,
+    ste_steps: int = 20,
+    scale_steps: int = 30,
+    ste_lr: float = 2e-4,
+    scale_lr: float = 3e-4,
+    grad_accum: int = 2,
+    eval_every: int = 15,
+    max_trainable_param_elems: int = 120_000,
+    tag: str = "trellis_refine",
+) -> Tuple[float, float]:
+    """PV-Tuning-style discrete code refinement for `TrellisVQLinear` layers.
+
+    Each round alternates:
+      1. Short continuous STE step on `TrellisVQLinear._ste_weight` (zero-jump init)
+      2. Hessian-aware C++20 Viterbi re-projection onto valid Col-Trellis codes
+      3. Frozen-code group-scale + tiny-param polish via `polish_model`
+      4. Strict monotonic validation guard (keeps snapshot only if `val < best_val`)
+    """
+    trellis_mods = [(name, m) for name, m in module.named_modules() if _is_trellis_linear(m)]
+    if not trellis_mods or rounds <= 0:
+        return 0.0, 0.0
+
+    def _snapshot() -> Dict[str, torch.Tensor]:
+        snap: Dict[str, torch.Tensor] = {}
+        for name, m in trellis_mods:
+            for bname in ("codes_packed", "scales", "scale_row", "sp_row_ptr", "sp_col_idx", "sp_vals"):
+                buf = m._buffers.get(bname)
+                if buf is not None:
+                    snap[f"{name}.{bname}"] = buf.detach().cpu().clone()
+            if isinstance(getattr(m, "bias", None), nn.Parameter):
+                snap[f"{name}.bias"] = m.bias.detach().cpu().clone()
+        for pname, p in module.named_parameters():
+            if p.is_floating_point() and p.numel() < max_trainable_param_elems:
+                snap[f"__p__.{pname}"] = p.detach().cpu().clone()
+        return snap
+
+    def _restore(snap: Dict[str, torch.Tensor]) -> None:
+        p_map = dict(module.named_parameters())
+        with torch.no_grad():
+            for name, m in trellis_mods:
+                for bname in ("codes_packed", "scales", "scale_row", "sp_row_ptr", "sp_col_idx", "sp_vals"):
+                    key = f"{name}.{bname}"
+                    if key in snap and m._buffers.get(bname) is not None:
+                        m._buffers[bname].copy_(snap[key].to(device=m._buffers[bname].device, dtype=m._buffers[bname].dtype))
+                bk = f"{name}.bias"
+                if bk in snap and isinstance(getattr(m, "bias", None), nn.Parameter):
+                    m.bias.copy_(snap[bk].to(device=m.bias.device, dtype=m.bias.dtype))
+                m.clear_cache()
+            for key, val in snap.items():
+                if key.startswith("__p__."):
+                    pn = key[6:]
+                    if pn in p_map:
+                        p_map[pn].copy_(val.to(device=p_map[pn].device, dtype=p_map[pn].dtype))
+
+    module.eval()
+    with torch.no_grad():
+        val_init = float(val_loss_fn())
+    best_val = val_init
+    best_snap = _snapshot()
+
+    t0 = time.time()
+    for r_idx in range(1, int(rounds) + 1):
+        # Phase 1: short continuous STE step on full weights
+        for p in module.parameters():
+            p.requires_grad_(False)
+        ste_params: List[nn.Parameter] = []
+        for _name, m in trellis_mods:
+            m.enter_ste_weight_mode()
+            ste_params.append(m._ste_weight)
+
+        opt = torch.optim.AdamW(ste_params, lr=ste_lr, weight_decay=0.0)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, ste_steps), eta_min=ste_lr * 0.1)
+        module.train()
+        ste_loss_last = 0.0
+        for step in range(1, int(ste_steps) + 1):
+            opt.zero_grad(set_to_none=True)
+            acc = 0.0
+            for g_i in range(grad_accum):
+                loss = step_loss_fn((r_idx * 1000 + step) * grad_accum + g_i)
+                if not torch.isfinite(loss):
+                    continue
+                (loss / grad_accum).backward()
+                acc += float(loss.item()) / grad_accum
+            torch.nn.utils.clip_grad_norm_(ste_params, max_norm=1.0)
+            opt.step()
+            sched.step()
+            ste_loss_last = acc
+
+        # Phase 2: Hessian-aware Viterbi re-projection onto valid Col-Trellis codes
+        module.eval()
+        for name, m in trellis_mods:
+            cov = grams.get(name) if grams else None
+            if cov is not None and cov.shape[0] == m.in_features and torch.isfinite(cov).all():
+                cov_d = cov.to(device="cpu", dtype=torch.float64)
+                L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
+                m.exit_ste_weight_mode(reencode=True, L_gram=L_t, gram_raw=cov_d, scale_refit_sweeps=2)
+            else:
+                m.exit_ste_weight_mode(reencode=True, scale_refit_sweeps=2)
+
+        # Phase 3: frozen-code scale + tiny-param polish
+        if scale_steps > 0:
+            polish_model(
+                module,
+                step_loss_fn,
+                val_loss_fn,
+                steps=scale_steps,
+                lr=scale_lr,
+                grad_accum=grad_accum,
+                eval_every=max(1, min(eval_every, scale_steps)),
+                max_trainable_param_elems=max_trainable_param_elems,
+                tag=f"{tag}.r{r_idx}",
+            )
+
+        module.eval()
+        with torch.no_grad():
+            v_after = float(val_loss_fn())
+        improved = v_after < best_val
+        if improved:
+            best_val = v_after
+            best_snap = _snapshot()
+            print(
+                f"  [{tag}] round {r_idx}/{rounds} ste_loss={ste_loss_last:.5f} "
+                f"val={v_after:.5f} (init={val_init:.5f} best={best_val:.5f}*) ({time.time()-t0:.1f}s)"
+            )
+        else:
+            print(
+                f"  [{tag}] round {r_idx}/{rounds} ste_loss={ste_loss_last:.5f} "
+                f"val={v_after:.5f} (kept best={best_val:.5f}) ({time.time()-t0:.1f}s)"
+            )
+            _restore(best_snap)
+
+    _restore(best_snap)
+    module.eval()
+    for p in module.parameters():
+        p.requires_grad_(False)
     return val_init, best_val
 
 
@@ -1332,21 +2130,97 @@ class Recipe:
         scale_quant: str = "uint8_row",
         ecvq_lambda: float = 0.0,
         min_in_features: int = 16,
+        trellis_L: int = 12,
+        trellis_codebook: str = "ih4",
+        trellis_tile_n: int = 256,
+        sparse_outlier_frac: float = 0.0,
+        asymmetric_blocks: Optional[str] = None,
+        asymmetric_damp: float = 0.01,
+        zipf_hot_k: int = 4096,
     ) -> "Recipe":
+        counts: Dict[str, int] = {"linear": 0, "embedding": 0, "skipped": 0}
+        wants_zipf = default.strip().lower() in _ZIPF_EMB_PRESETS or any(
+            str(v).strip().lower() in _ZIPF_EMB_PRESETS for v in (rules or {}).values()
+        )
+        token_counts = collect_token_counts(self.model, calibrate) if (calibrate is not None and wants_zipf) else None
+        if asymmetric_blocks is not None and calibrate is not None:
+            ac = quantize_blocks_asymmetric(
+                self.model,
+                asymmetric_blocks,
+                calibrate,
+                default=default,
+                rules=rules,
+                damp_rel=asymmetric_damp,
+                group_size=group_size,
+                fwht_block_size=fwht_block_size,
+                scale_quant=scale_quant,
+                ecvq_lambda=ecvq_lambda,
+                min_in_features=min_in_features,
+                trellis_L=trellis_L,
+                trellis_codebook=trellis_codebook,
+                trellis_tile_n=trellis_tile_n,
+                sparse_outlier_frac=sparse_outlier_frac,
+                device=self.device,
+            )
+            counts["linear"] += ac.get("linear", 0)
+            counts["skipped"] += ac.get("skipped", 0)
         grams = collect_grams(self.model, calibrate) if calibrate is not None else None
-        counts = quantize_model(
+        rem_counts = quantize_model(
             self.model,
             default=default,
             rules=rules,
             grams=grams,
+            token_counts=token_counts,
+            zipf_hot_k=zipf_hot_k,
             group_size=group_size,
             fwht_block_size=fwht_block_size,
             scale_quant=scale_quant,
             ecvq_lambda=ecvq_lambda,
             min_in_features=min_in_features,
             device=self.device,
+            trellis_L=trellis_L,
+            trellis_codebook=trellis_codebook,
+            trellis_tile_n=trellis_tile_n,
+            sparse_outlier_frac=sparse_outlier_frac,
         )
+        for k in counts:
+            counts[k] += rem_counts.get(k, 0)
         self.history.append({"step": "quantize", "default": default, "scale_quant": scale_quant, "counts": counts})
+        return self
+
+    def refine_trellis(
+        self,
+        loss_fn: Callable[[int], torch.Tensor],
+        val_fn: Callable[[], float],
+        *,
+        module: Optional[nn.Module] = None,
+        calibrate: Optional[Callable[[nn.Module], Any]] = None,
+        rounds: int = 2,
+        ste_steps: int = 20,
+        scale_steps: int = 30,
+        ste_lr: float = 2e-4,
+        scale_lr: float = 3e-4,
+        grad_accum: int = 2,
+        eval_every: int = 15,
+        tag: str = "trellis_refine",
+    ) -> "Recipe":
+        target_mod = module if module is not None else self.model
+        grams = collect_grams(target_mod, calibrate) if calibrate is not None else None
+        v_init, v_best = refine_trellis_codes(
+            target_mod,
+            loss_fn,
+            val_fn,
+            grams=grams,
+            rounds=rounds,
+            ste_steps=ste_steps,
+            scale_steps=scale_steps,
+            ste_lr=ste_lr,
+            scale_lr=scale_lr,
+            grad_accum=grad_accum,
+            eval_every=eval_every,
+            tag=tag,
+        )
+        self.history.append({"step": "refine_trellis", "tag": tag, "val_init": round(v_init, 6), "val_best": round(v_best, 6)})
         return self
 
     def cross_residual(
