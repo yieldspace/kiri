@@ -1,0 +1,74 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kiri-opt"
+version = "0.7.0"
+description = "KIRI: PyTorch model compression, quantization, and Graph IR optimizing compiler for kiri-runtime"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Yieldspace" }]
+requires-python = ">=3.10"
+keywords = ["quantization", "compression", "pytorch", "compiler", "graph-ir", "safetensors", "kiri"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "kiri-runtime[torch]>=0.2.1",
+    "torch>=2.2",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "safetensors>=0.4",
+    "rich>=13.7",
+    "tokenizers>=0.20,<0.23",
+]
+
+[project.urls]
+Homepage = "https://github.com/yieldspace/kiri"
+Repository = "https://github.com/yieldspace/kiri"
+Issues = "https://github.com/yieldspace/kiri/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+edge = ["onnx>=1.15", "onnxruntime>=1.17"]
+apple = ["coremltools>=7.2"]
+all = ["transformers>=4.40", "huggingface_hub>=0.23", "timm>=0.9", "einops>=0.7"]
+
+[project.scripts]
+kiri = "kiri.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["kiri*"]
+
+[tool.setuptools.package-data]
+"kiri.kernels" = ["cpu/*.cpp", "cuda/*.cu"]
+"kiri.optimizer" = ["_lib/*"]
+
+[tool.setuptools.data-files]
+"share/kiri/skills/kiri-optimize" = ["skills/kiri-optimize/SKILL.md"]
+"share/kiri/skills/kiri-optimize/references" = ["skills/kiri-optimize/references/*.md"]

@@ -1,0 +1,104 @@
+# Verification, Diagnostics & Runtime Deployment
+
+Generic checklist for auditing size, verifying numerical parity, diagnosing quality regressions, and deploying KIRI Graph IR bundles across CPU, CUDA, Metal, WASM, and Browser WebGPU.
+
+---
+
+## 1. Size & Weight-Deduplication Audit
+
+Check both the in-memory PyTorch model (before export) and the serialized bundle (after export):
+
+```python
+import kiri
+print(kiri.physical_size_breakdown(model))
+```
+
+```bash
+kiri info bundle_out
+```
+
+Confirm:
+
+- **Total size**: `bundle_out/model.safetensors` meets your physical budget.
+- **Weight deduplication**: shared/tied weights (such as tied embeddings and output heads, or `CrossResidual` base weights) are stored **once**. Inspect safetensors tensor keys if a bundle is unexpectedly larger than `physical_size_breakdown(model)`:
+  ```python
+  from safetensors import safe_open
+  with safe_open("bundle_out/model.safetensors", framework="pt") as f:
+      keys = list(f.keys())
+      scales_u8 = [k for k in keys if k.endswith(".scales") and f.get_slice(k).get_dtype() == "U8"]
+      print(f"tensors={len(keys)}, uint8_row_scales={len(scales_u8)}")
+  ```
+- **Scale format**: when `scale_quant="uint8_row"` is enabled, confirm `.scales` tensors for `1bit`–`3bit` layers are stored as `U8` (paired with FP16 `.scale_row`), not expanded back to `F16`.
+
+---
+
+## 2. Numerical Parity & Performance Verification
+
+### Verify Pass Invariants & Timing
+
+When running `kiri opt` or `kiri build`, use:
+
+- `--verify-each` to validate Graph IR invariants after every compiler pass.
+- `--profile-passes` to inspect per-pass latency and `ops_before -> ops_after` reductions.
+
+### Verify Bundle Parity Against PyTorch
+
+- Via CLI: `kiri build ... --verify --device <cpu|cuda|metal|auto>`.
+- Via Python SDK: `recipe.export(..., verify=True, runtime_device="auto")` or directly:
+  ```python
+  report = kiri.verify_bundle_functions(
+      "bundle_out",
+      calls=[("main", {"x": sample_x}, {"y": ref_y})],
+      device="auto",
+  )
+  print(report)
+  ```
+- Check `finite == True` and confirm `rel_l2` and `max_abs_err` are small and consistent across every target backend you plan to ship.
+
+### Benchmark Runtime Latency
+
+```bash
+# Single-function latency benchmark
+kiri bench bundle_out --device auto --function main --seq-len 64
+
+# Autoregressive generation benchmark (for models with AR pipeline metadata)
+kiri bench bundle_out --device auto --generate 64 --prompt 1,2,3,4
+```
+
+Look for `total_cpu_fallback_ops` (should be `0` or minimal on GPU/Metal targets) and `total_arena_bytes` (confirm static arena fits comfortably within target RAM/VRAM).
+
+---
+
+## 3. Diagnostic Matrix
+
+| Symptom | Likely Cause | Action / Lever |
+|---|---|---|
+| Sudden global accuracy collapse, `NaN`, or `inf` | Unprotected FP16 overflow, bad calibration stats, or broken custom graph op | Disable `--fp16` to isolate; inspect input/output ranges; check `--calib` covers representative inputs; rerun with `--verify-each` |
+| Moderate accuracy loss across all outputs | Default bit budget too tight for error-amplifying layers | Raise precision on sensitive layers via `--layer-rules` (e.g. `4bit`/`8bit`); lower `--group-size` from `128` to `64`; add `--residual-rank` on `1bit`–`3bit` layers |
+| Errors concentrated in one stage of a multi-stage model | Upstream quantization shift or one starved stage | Quantize upstream → downstream using actual quantized upstream activations; protect boundary/output layers with `--protect` or `4bit`/`fp16` |
+| `polish_model` prints no `*` improvements (rolls back to `val_init`) | `lr` / `scale_lr_mult` too large for tightly spaced scales, noisy mini-batch loss, or validation mismatch | Lower `lr` (e.g. `5e-5`–`1e-4`), reduce `scale_lr_mult` (`1.5`–`2.5`), increase `grad_accum` (`8`+), and verify `val_fn` is deterministic and held out |
+| Proxy MSE looks fine, but perceived quality drops (e.g. dull/muffled audio) | Uniform MSE under-weights high-frequency or perceptually sensitive directions | Inspect band energy with `kiri.spectral_band_report(ref_wav, pred_wav, sr=...)`; switch polish objective to `kiri.hf_mr_stft_loss` and/or `kiri.compute_jacobian_metric` |
+| Bundle much larger than expected | Duplicate shared weights, `f16` scales instead of `uint8_row`, or large unquantized embeddings/heads | Check `physical_size_breakdown(model)` and safetensors keys; set `--scale-quant uint8_row`; set `--embed-precision`; lower `--min-quant-params` if many medium-small layers were skipped |
+| High latency despite small weight file | Decode overhead on compute-bound batches, unfused siblings, or excessive CPU fallbacks | Pass `--batch-size` matching real usage; enable `--fuse-siblings` / `--optimize-conv`; promote hot compute-bound layers to `4bit`/`8bit`/`fp16`; check `total_cpu_fallback_ops` |
+| High peak memory (`total_arena_bytes`) | Overly generous `max_dims` on dynamic axes | Tighten `max_dims` in `kiri.GraphFn` to actual deployment limits and use `-O Os` / `-O Oz` |
+
+---
+
+## 4. Export & Target Backend Checklist
+
+### Graph IR Tracing Rules
+
+- Keep traced `forward()` paths free of data-dependent Python branching.
+- Wrap custom 1D/2D RMSNorm modules with `kiri.TraceableRMSNorm`.
+- Pick dummy trace sequence lengths using `kiri.choose_safe_trace_len(...)` so sequence dimensions never accidentally equal hidden/head dimensions during symbolic shape tracing.
+- For iterative or autoregressive graphs, split into explicit `kiri.GraphFn` functions (e.g. encoder, step, decoder) and tie persistent states with `state_pairs`.
+- Run `kiri.prepare_for_export(model)` (automatically called by `Recipe.export`) so models are in CPU eval mode with normalized FP16 dense weights and deduplicated tied buffers.
+
+### Browser WebGPU Deployment Checklist
+
+- **Tensor rank ≤ 4D**: fold any 5D intermediate tensors to 4D before exporting/dispatching ops that lack 5D WGSL kernels.
+- **Buffer size limits**: ensure the runtime requests raised `maxBufferSize` and `maxStorageBufferBindingSize` when weight tensors exceed default WebGPU limits (128 MB / 256 MB).
+- **Scale & op support**: confirm the deployed web runtime build matches your exported quantization ops (e.g. `uint8_row` scales, quantized embeddings, custom activation/padding ops) and resolves WGSL assets relative to `import.meta.url`.
+- **Large outputs & memory**: chunk long decoding passes instead of materializing giant single-shot activation buffers.
+- **Caching**: bump Cache Storage / IndexedDB version keys whenever replacing a bundle under the same URL so browsers do not mix old graphs with new weights.
+- **End-to-end smoke test**: verify initialization (zero console/WebGPU validation errors), run a real inference end-to-end, and confirm finite non-degenerate output values.

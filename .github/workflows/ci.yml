@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --frozen --python ${{ matrix.python-version }} --group dev
+
+      - name: Verify CLI, skill, and C++17 CPU quant kernel
+        run: |
+          uv run kiri --help > /dev/null
+          uv run python -m kiri --help > /dev/null
+          uv run kiri doctor
+          uv run kiri skills --json > /dev/null
+          uv run python -c "import kiri; st = kiri.kernel_status(); print(st); assert st['cpu'], f'CPU kernel unavailable: {st}'"
+
+      - name: Run test suite
+        run: uv run pytest -v tests/
+
+  wheel-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C++23 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++-13 ninja-build
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build platform wheel and verify packaged files
+        env:
+          CXX: g++-13
+          KIRI_OPTIMIZER_NATIVE_ARCH: "OFF"
+          KIRI_OPTIMIZER_USE_BLAS: "OFF"
+        run: |
+          uv build --wheel -o dist-ci
+          python3 - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist-ci/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          assert "py3-none-any" not in wheels[0], f"Expected platform wheel, got {wheels[0]}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          required = [
+              "kiri/__main__.py",
+              "kiri/kernels/cpu/kiri_cpu_quant_kernels.cpp",
+              "kiri/kernels/cuda/kiri_cuda_kernels.cu",
+              "kiri/optimizer/_lib/libkiri_optimizer.so",
+          ]
+          for r in required:
+              assert r in names, f"Missing {r} in wheel"
+          assert any(n.endswith("kiri-optimize/SKILL.md") for n in names), "Missing kiri-optimize/SKILL.md in wheel"
+          print(f"Verified {wheels[0]} ({len(names)} entries)")
+          PY
+
+  engine-cpp23:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install C++23 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++-13 ninja-build
+
+      - name: Build C++23 optimizer standalone
+        env:
+          CXX: g++-13
+        run: |
+          cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKIRI_OPTIMIZER_NATIVE_ARCH=OFF
+          cmake --build engine/build -j
+          ./engine/build/kiri-opt --help

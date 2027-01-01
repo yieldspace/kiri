@@ -1,0 +1,241 @@
+/*
+ * kiri_optimizer.h — Unified Vertical C11 ABI for the KIRI C++23 Optimizer Engine.
+ *
+ * ONE engine manages, schedules, caches analyses for, guards (rollback), verifies,
+ * and executes ALL KIRI optimizations vertically across:
+ *   - Model domain  (PGO cleanup, Depth/SubBlock, AffineBypass, SharedBasis,
+ *                    CircuitCarving, Quantization, Aux, Polish, LICM, FP16 + custom)
+ *   - Bridge domain (`export_graph` transitions live model -> Graph IR)
+ *   - Graph domain  (15 built-in C++23 Graph IR passes + custom C++/Python plugins)
+ */
+
+#ifndef KIRI_OPTIMIZER_H
+#define KIRI_OPTIMIZER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+  #if defined(KIRI_OPTIMIZER_BUILD_SHARED)
+    #define KIRI_OPT_API __declspec(dllexport)
+  #elif defined(KIRI_OPTIMIZER_USE_SHARED)
+    #define KIRI_OPT_API __declspec(dllimport)
+  #else
+    #define KIRI_OPT_API
+  #endif
+#elif defined(__GNUC__) || defined(__clang__)
+  #define KIRI_OPT_API __attribute__((visibility("default")))
+#else
+  #define KIRI_OPT_API
+#endif
+
+#define KIRI_OPTIMIZER_ABI_VERSION 1
+
+typedef struct KiriOptimizer KiriOptimizer;
+
+/* Model-domain analysis provider callback (returns 0 on success). */
+typedef int (*KiriOptAnalysisFn)(
+    const char* analysis_name,
+    const char* req_json,
+    char** out_err,
+    void* user_data
+);
+
+/* Model/Bridge-domain pass execution callback (returns 0 on success). */
+typedef int (*KiriOptModelPassFn)(
+    const char* pass_name,
+    const char* options_json,
+    int* out_changed,
+    char** out_metrics_json,
+    char** out_invalidated_json,
+    char** out_err,
+    void* user_data
+);
+
+/* Snapshot callback for guarded(...) rollback on model passes.
+ * action: 0=capture, 1=restore, 2=drop, 3=measure_current_score */
+typedef int (*KiriOptSnapshotFn)(
+    int action,
+    int64_t* handle_io,
+    double* out_metric_score,
+    char** out_err,
+    void* user_data
+);
+
+/* Graph-domain external callback pass (returns 0 on success). */
+typedef int (*KiriOptGraphPassFn)(
+    const char* ir_json,
+    size_t ir_len,
+    const char* options_json,
+    char** out_ir_json,
+    size_t* out_ir_len,
+    char** out_err,
+    void* user_data
+);
+
+KIRI_OPT_API int kiri_opt_abi_version(void);
+KIRI_OPT_API KiriOptimizer* kiri_opt_create(void);
+KIRI_OPT_API void kiri_opt_destroy(KiriOptimizer* opt);
+KIRI_OPT_API void kiri_opt_free_buffer(void* ptr);
+
+/* Introspection & target management */
+KIRI_OPT_API char* kiri_opt_list_passes_json(const KiriOptimizer* opt);
+KIRI_OPT_API char* kiri_opt_list_targets_json(const KiriOptimizer* opt);
+KIRI_OPT_API int kiri_opt_register_target_json(
+    KiriOptimizer* opt,
+    const char* target_json,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_estimate_linear_latency_us(
+    const KiriOptimizer* opt,
+    const char* target_name,
+    int64_t d_out,
+    int64_t d_in,
+    double bits,
+    int64_t batch_tokens,
+    int64_t group_size,
+    int symmetric,
+    int has_bias,
+    double* out_latency_us,
+    char** out_err
+);
+
+/* Dynamic registration of Analyses, Model/Bridge Passes, Snapshot Handler, Graph Passes */
+KIRI_OPT_API int kiri_opt_register_analysis(
+    KiriOptimizer* opt,
+    const char* analysis_name,
+    KiriOptAnalysisFn fn,
+    void* user_data,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_register_model_pass(
+    KiriOptimizer* opt,
+    const char* spec_json,
+    KiriOptModelPassFn fn,
+    void* user_data,
+    char** out_err
+);
+KIRI_OPT_API void kiri_opt_set_model_snapshot_handler(
+    KiriOptimizer* opt,
+    KiriOptSnapshotFn fn,
+    void* user_data
+);
+KIRI_OPT_API int kiri_opt_register_graph_pass(
+    KiriOptimizer* opt,
+    const char* name,
+    const char* phase,
+    const char* description,
+    int is_module_pass,
+    KiriOptGraphPassFn fn,
+    void* user_data,
+    char** out_err
+);
+
+/* Unified vertical planning & execution */
+KIRI_OPT_API int kiri_opt_plan_pipeline_json(
+    const KiriOptimizer* opt,
+    const char* pass_names_json,
+    char** out_plan_json,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_run_vertical_json(
+    KiriOptimizer* opt,
+    const char* dsl,
+    const char* target_name,
+    int64_t batch_tokens,
+    int objective,
+    int verify_each,
+    int reset_analyses,
+    const char* graph_json_opt,
+    size_t graph_json_len_opt,
+    const uint8_t* weights_buf_opt,
+    size_t weights_len_opt,
+    char** out_report_json,
+    char** out_graph_json,
+    size_t* out_graph_json_len,
+    uint8_t** out_weights_buf,
+    size_t* out_weights_len,
+    char** out_err
+);
+
+/* Direct Graph IR optimization, verification, cost & global RD solver */
+KIRI_OPT_API int kiri_opt_optimize_graph_memory(
+    KiriOptimizer* opt,
+    const char* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    const char* pipeline_or_opt_level,
+    const char* target_name,
+    int64_t batch_tokens,
+    int objective,
+    int verify_each,
+    char** out_graph_json,
+    size_t* out_graph_json_len,
+    uint8_t** out_weights_buf,
+    size_t* out_weights_len,
+    char** out_report_json,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_optimize_graph_files(
+    KiriOptimizer* opt,
+    const char* graph_json_path,
+    const char* weights_path,
+    const char* out_dir,
+    const char* pipeline_or_opt_level,
+    const char* target_name,
+    int64_t batch_tokens,
+    int objective,
+    int verify_each,
+    char** out_report_json,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_verify_graph_memory(
+    const KiriOptimizer* opt,
+    const char* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    const char* target_name,
+    char** out_diags_json
+);
+KIRI_OPT_API int kiri_opt_analyze_cost_memory(
+    const KiriOptimizer* opt,
+    const char* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    const char* target_name,
+    int64_t batch_tokens,
+    char** out_cost_json,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_solve_rd_json(
+    const char* request_json,
+    char** out_solution_json,
+    char** out_err
+);
+
+/* Profile-Guided Optimization (PGO) statistics attachment */
+KIRI_OPT_API int kiri_opt_load_pgo_file(
+    KiriOptimizer* opt,
+    const char* pgo_path,
+    char** out_err
+);
+KIRI_OPT_API int kiri_opt_set_pgo_memory(
+    KiriOptimizer* opt,
+    const uint8_t* pgo_buf,
+    size_t pgo_len,
+    char** out_err
+);
+KIRI_OPT_API void kiri_opt_clear_pgo(KiriOptimizer* opt);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* KIRI_OPTIMIZER_H */
