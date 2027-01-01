@@ -42,7 +42,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Type, Union
 import warnings
 
 import numpy as np
@@ -58,6 +58,12 @@ from kiri.quant import (
     pack_int4,
     quantize_groupwise_rtn,
     reverse_cholesky_obq,
+)
+from kiri.rate_alloc import (
+    TrellisAllocationReport,
+    allocate_trellis_rates,
+    collect_output_fisher,
+    linear_mode_bytes,
 )
 from kiri.seed_vq import SeedVQLinear, SeedVQSpec, encode_seed_vq_block_obq
 from kiri.sites import get_module_by_path, set_module_by_path
@@ -97,6 +103,10 @@ __all__ = [
     # Quantization, Cross-Residual, Polish, Diagnostics
     "collect_grams",
     "collect_token_counts",
+    "collect_output_fisher",
+    "allocate_trellis_rates",
+    "TrellisAllocationReport",
+    "linear_mode_bytes",
     "cholesky_from_gram",
     "quantize_model",
     "quantize_blocks_asymmetric",
@@ -124,15 +134,15 @@ _MODE_TO_BPB: Dict[str, int] = {
 
 _CANON_E8_MODE: Dict[str, str] = {
     "1bit": "e8_1p0",
-    "e8_1p0": "e8_1p0",
+    "e8-1bit": "e8_1p0",
     "1.5bit": "e8_1p5",
-    "e8_1p5": "e8_1p5",
+    "e8-1.5bit": "e8_1p5",
     "2bit": "e8_2p0",
-    "e8_2p0": "e8_2p0",
+    "e8-2bit": "e8_2p0",
     "2.5bit": "e8_2p5",
-    "e8_2p5": "e8_2p5",
+    "e8-2.5bit": "e8_2p5",
     "3bit": "e8_3p0",
-    "e8_3p0": "e8_3p0",
+    "e8-3bit": "e8_3p0",
 }
 
 
@@ -961,18 +971,7 @@ def _infer_device(model: nn.Module, explicit: Optional[Union[str, torch.device]]
     return torch.device("cpu")
 
 
-_CANON_TRELLIS_MODE: Dict[str, str] = {
-    "trellis_1p0": "trellis_1p0",
-    "t1bit": "trellis_1p0",
-    "trellis_1p5": "trellis_1p5",
-    "t1.5bit": "trellis_1p5",
-    "trellis_2p0": "trellis_2p0",
-    "t2bit": "trellis_2p0",
-    "trellis_2p5": "trellis_2p5",
-    "t2.5bit": "trellis_2p5",
-    "trellis_3p0": "trellis_3p0",
-    "t3bit": "trellis_3p0",
-}
+_CANON_TRELLIS_MODE = frozenset({"1bit", "1.5bit", "2bit", "2.5bit", "3bit"})
 
 
 def _make_e8_spec(
@@ -985,7 +984,9 @@ def _make_e8_spec(
     in_features: int = 768,
     salt_str: str = "",
 ) -> SeedVQSpec:
-    canon = _CANON_E8_MODE.get(mode, mode)
+    if mode not in _CANON_E8_MODE:
+        raise ValueError(f"Unsupported E8 quantization mode {mode!r}; expected one of {sorted(_CANON_E8_MODE)}")
+    canon = _CANON_E8_MODE[mode]
     bpb = _MODE_TO_BPB[canon]
     fbs = int(fwht_block_size)
     while fbs >= 8 and (in_features % fbs != 0):
@@ -1095,13 +1096,16 @@ def quantize_model(
     trellis_codebook: str = "ih4",
     trellis_tile_n: int = 256,
     sparse_outlier_frac: float = 0.0,
+    lrq_rank: int = 0,
+    lrq_bits: int = 8,
 ) -> Dict[str, int]:
     """Quantize `nn.Linear` and `nn.Embedding` modules in-place using glob rules.
 
-    Supported modes: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit`, `4bit`, `8bit`,
-    `trellis_1p0`/`t1bit`, `trellis_1p5`/`t1.5bit`, `trellis_2p0`/`t2bit`,
-    `trellis_2p5`/`t2.5bit`, `trellis_3p0`/`t3bit`,
-    `zipf_4_1`, `zipf_4_1.5`, `zipf_2.5_1`, `zipf_2.5_1.5` (embeddings), `fp16`, `keep`.
+    Supported modes:
+      - `nn.Linear`: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit` (Col-Trellis default),
+        `e8-1bit`..`e8-3bit` (explicit E8 lattice), `4bit`, `8bit`, `fp16`, `keep`.
+      - `nn.Embedding`: `zipf_4_1`, `zipf_4_1.5`, `zipf_2.5_1`, `zipf_2.5_1.5`,
+        `4bit`, `8bit`, `1bit`..`3bit` (E8), `fp16`, `keep`.
     """
     dev = _infer_device(model, device)
     targets = [(name, mod) for name, mod in list(model.named_modules()) if isinstance(mod, (nn.Linear, nn.Embedding))]
@@ -1206,7 +1210,7 @@ def quantize_model(
         elif mode in _CANON_TRELLIS_MODE:
             from kiri.trellis_vq import TrellisVQLinear, make_trellis_spec
 
-            t_mode = _CANON_TRELLIS_MODE[mode]
+            t_mode = mode
             fbs = int(fwht_block_size)
             while fbs >= 8 and (in_f % fbs != 0):
                 fbs //= 2
@@ -1223,15 +1227,38 @@ def quantize_model(
                 act_order=True,
                 sparse_outlier_frac=float(sparse_outlier_frac),
             )
-            if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
+            if int(lrq_rank) > 0:
+                from kiri.lrq import fit_lrq_linear
+
+                if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
+                    cov_d = cov.to(device="cpu", dtype=torch.float64)
+                    L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
+                else:
+                    cov_d = torch.eye(in_f, dtype=torch.float64)
+                    L_t = cov_d
+                t_mod, _, _ = fit_lrq_linear(
+                    mod.weight.detach().to(device="cpu", dtype=torch.float64),
+                    cov_d,
+                    L_t,
+                    None,
+                    spec_t,
+                    int(lrq_rank),
+                    lrq_bits=int(lrq_bits),
+                    bias=mod.bias,
+                    group_size=int(group_size),
+                    scale_refit_sweeps=2,
+                )
+                set_module_by_path(model, path, t_mod.to(dev))
+            elif cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
                 cov_d = cov.to(device="cpu", dtype=torch.float64)
                 L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
                 t_mod, _ = TrellisVQLinear.from_linear(
                     mod, spec_t, L_gram=L_t, gram_raw=cov_d, scale_refit_sweeps=2, rtn_guard=False
                 )
+                set_module_by_path(model, path, t_mod)
             else:
                 t_mod, _ = TrellisVQLinear.from_linear(mod, spec_t, scale_refit_sweeps=2, rtn_guard=False)
-            set_module_by_path(model, path, t_mod)
+                set_module_by_path(model, path, t_mod)
         else:
             spec = _make_e8_spec(
                 mode,
@@ -1307,6 +1334,8 @@ def _quantize_single_linear(
     trellis_tile_n: int,
     sparse_outlier_frac: float,
     dev: torch.device,
+    lrq_rank: int = 0,
+    lrq_bits: int = 8,
 ) -> nn.Module:
     in_f, out_f = int(mod.in_features), int(mod.out_features)
     if mode in ("4bit", "8bit", "w4", "w8", "w4_g64", "w4_g128"):
@@ -1330,7 +1359,7 @@ def _quantize_single_linear(
     if mode in _CANON_TRELLIS_MODE:
         from kiri.trellis_vq import TrellisVQLinear, make_trellis_spec
 
-        t_mode = _CANON_TRELLIS_MODE[mode]
+        t_mode = mode
         fbs = int(fwht_block_size)
         while fbs >= 8 and (in_f % fbs != 0):
             fbs //= 2
@@ -1347,6 +1376,32 @@ def _quantize_single_linear(
             act_order=True,
             sparse_outlier_frac=float(sparse_outlier_frac),
         )
+        if int(lrq_rank) > 0:
+            from kiri.lrq import fit_lrq_linear
+
+            cov_d = (
+                gram_raw.to(device="cpu", dtype=torch.float64)
+                if gram_raw is not None
+                else torch.eye(in_f, dtype=torch.float64)
+            )
+            L_t = (
+                L_gram.to(device="cpu", dtype=torch.float64)
+                if L_gram is not None
+                else cholesky_from_gram(cov_d, damping_alpha=1e-2)
+            )
+            t_mod, _, _ = fit_lrq_linear(
+                w_target.to(device="cpu", dtype=torch.float64),
+                cov_d,
+                L_t,
+                None,
+                spec_t,
+                int(lrq_rank),
+                lrq_bits=int(lrq_bits),
+                bias=mod.bias,
+                group_size=int(group_size),
+                scale_refit_sweeps=2,
+            )
+            return t_mod.to(dev)
         t_mod, _ = TrellisVQLinear.from_linear(
             mod,
             spec_t,
@@ -1382,7 +1437,7 @@ def quantize_blocks_asymmetric(
     blocks_attr: str,
     run_calib_fn: Callable[[nn.Module], Any],
     *,
-    default: str = "trellis_1p5",
+    default: str = "1.5bit",
     rules: Optional[Mapping[str, str]] = None,
     damp_rel: float = 0.01,
     intra_block: bool = True,
@@ -1396,6 +1451,8 @@ def quantize_blocks_asymmetric(
     trellis_codebook: str = "ih4",
     trellis_tile_n: int = 256,
     sparse_outlier_frac: float = 0.0,
+    lrq_rank: int = 0,
+    lrq_bits: int = 8,
     device: Optional[Union[str, torch.device]] = None,
 ) -> Dict[str, int]:
     """Generic Sequential Asymmetric (Error-Absorbing / GPTAQ-style) OBQ over a block stack.
@@ -1569,6 +1626,8 @@ def quantize_blocks_asymmetric(
                     trellis_tile_n=trellis_tile_n,
                     sparse_outlier_frac=sparse_outlier_frac,
                     dev=dev,
+                    lrq_rank=lrq_rank,
+                    lrq_bits=lrq_bits,
                 )
                 set_module_by_path(blk, s, q_mod)
                 counts["linear"] += 1
@@ -2134,22 +2193,75 @@ class Recipe:
         trellis_codebook: str = "ih4",
         trellis_tile_n: int = 256,
         sparse_outlier_frac: float = 0.0,
+        lrq_rank: int = 0,
+        lrq_bits: int = 8,
         asymmetric_blocks: Optional[str] = None,
         asymmetric_damp: float = 0.01,
         zipf_hot_k: int = 4096,
+        budget_bytes: Optional[int] = None,
+        budget_bpw: Optional[float] = None,
+        budget_like_mode: Optional[str] = None,
+        rate_candidates: Sequence[str] = ("1bit", "1.5bit", "2bit", "2.5bit"),
+        fisher_fn: Optional[Callable[[nn.Module], Iterable[Any]]] = None,
+        fisher_mode: str = "kl_gn",
+        fisher_probes: int = 4,
+        allocation_mode: str = "analytical",
     ) -> "Recipe":
         counts: Dict[str, int] = {"linear": 0, "embedding": 0, "skipped": 0}
         wants_zipf = default.strip().lower() in _ZIPF_EMB_PRESETS or any(
             str(v).strip().lower() in _ZIPF_EMB_PRESETS for v in (rules or {}).values()
         )
         token_counts = collect_token_counts(self.model, calibrate) if (calibrate is not None and wants_zipf) else None
+        eff_rules: Optional[Dict[str, str]] = dict(rules) if rules is not None else None
+        grams_alloc: Optional[Dict[str, torch.Tensor]] = None
+        alloc_summary: Optional[Dict[str, Any]] = None
+        wants_alloc = any(x is not None for x in (budget_bytes, budget_bpw, budget_like_mode))
+        if wants_alloc:
+            grams_alloc = collect_grams(self.model, calibrate) if calibrate is not None else None
+            fisher_alloc = (
+                collect_output_fisher(self.model, fisher_fn, mode=fisher_mode, num_probes=fisher_probes)
+                if fisher_fn is not None
+                else None
+            )
+            alloc_report = allocate_trellis_rates(
+                self.model,
+                budget_bytes=budget_bytes,
+                budget_bpw=budget_bpw,
+                budget_like_mode=budget_like_mode,
+                candidates=rate_candidates,
+                grams=grams_alloc,
+                output_fisher=fisher_alloc,
+                fixed_rules=rules,
+                distortion_mode=allocation_mode,
+                damp_rel=asymmetric_damp,
+                group_size=group_size,
+                fwht_block_size=fwht_block_size,
+                scale_quant=scale_quant,
+                min_in_features=min_in_features,
+                trellis_L=trellis_L,
+                trellis_codebook=trellis_codebook,
+                trellis_tile_n=trellis_tile_n,
+                sparse_outlier_frac=sparse_outlier_frac,
+            )
+            eff_rules = {**(rules or {}), **alloc_report.rules}
+            alloc_summary = {
+                "total_bytes": alloc_report.total_bytes,
+                "budget_bytes": alloc_report.budget_bytes,
+                "avg_bpw": round(alloc_report.avg_bpw, 4),
+                "rate_histogram": dict(alloc_report.rate_histogram),
+                "predicted_distortion_ratio": (
+                    round(alloc_report.predicted_distortion_ratio, 6)
+                    if alloc_report.predicted_distortion_ratio is not None
+                    else None
+                ),
+            }
         if asymmetric_blocks is not None and calibrate is not None:
             ac = quantize_blocks_asymmetric(
                 self.model,
                 asymmetric_blocks,
                 calibrate,
                 default=default,
-                rules=rules,
+                rules=eff_rules,
                 damp_rel=asymmetric_damp,
                 group_size=group_size,
                 fwht_block_size=fwht_block_size,
@@ -2160,15 +2272,21 @@ class Recipe:
                 trellis_codebook=trellis_codebook,
                 trellis_tile_n=trellis_tile_n,
                 sparse_outlier_frac=sparse_outlier_frac,
+                lrq_rank=lrq_rank,
+                lrq_bits=lrq_bits,
                 device=self.device,
             )
             counts["linear"] += ac.get("linear", 0)
             counts["skipped"] += ac.get("skipped", 0)
-        grams = collect_grams(self.model, calibrate) if calibrate is not None else None
+            grams = collect_grams(self.model, calibrate)
+        elif grams_alloc is not None:
+            grams = grams_alloc
+        else:
+            grams = collect_grams(self.model, calibrate) if calibrate is not None else None
         rem_counts = quantize_model(
             self.model,
             default=default,
-            rules=rules,
+            rules=eff_rules,
             grams=grams,
             token_counts=token_counts,
             zipf_hot_k=zipf_hot_k,
@@ -2182,10 +2300,20 @@ class Recipe:
             trellis_codebook=trellis_codebook,
             trellis_tile_n=trellis_tile_n,
             sparse_outlier_frac=sparse_outlier_frac,
+            lrq_rank=lrq_rank,
+            lrq_bits=lrq_bits,
         )
         for k in counts:
             counts[k] += rem_counts.get(k, 0)
-        self.history.append({"step": "quantize", "default": default, "scale_quant": scale_quant, "counts": counts})
+        entry: Dict[str, Any] = {
+            "step": "quantize",
+            "default": default,
+            "scale_quant": scale_quant,
+            "counts": counts,
+        }
+        if alloc_summary is not None:
+            entry["allocation"] = alloc_summary
+        self.history.append(entry)
         return self
 
     def refine_trellis(

@@ -17,7 +17,7 @@ KIRI-Trellis v1 replaces the 8-dimensional E8 Voronoi ladder as KIRI's next-gene
 | **Tile Height (`tile_n`)** | `256` rows | Any integer `> 0` | 128 unconstrained steps per tile; 0% steering loss; ideal GPU workgroup size |
 | **Vector Dim (`V`)** | `2` weights / step | Fixed in v1 | Minimal branchless state width, matches `ih4` 32-bit hash (2 × 4 nibbles) |
 | **Window Width (`L`)** | `12` bits | `{10, 11, 12, 14}` | `L=12` delivers +0.98 to +1.47 dB over E8; `L=10` is fast-encode option |
-| **Rate (`k_bits`)** | `2..6` (`1.0..3.0` bpw) | `2 <= k_bits <= 6, k_bits < L` | Modes: `trellis_1p0` (2), `1p5` (3), `2p0` (4), `2p5` (5), `3p0` (6) |
+| **Rate (`k_bits`)** | `2..6` (`1.0..3.0` bpw) | `2 <= k_bits <= 6, k_bits < L` | Modes: `1bit` (2), `1.5bit` (3), `2bit` (4), `2.5bit` (5), `3bit` (6) |
 | **Codebook (`codebook_mode`)** | `"ih4"` (0-byte ALU) | `{"ih4", "gauss_inv"}` | `ih4` ties/beats Acklam $\Phi^{-1}$ at every rate with zero LUT requirement |
 | **Seed (`trellis_seed`)** | `0x5452454C` (`"TREL"`) | Any `uint32` | Cross-platform deterministic overflow-free hash seed |
 | **Group Size (`group_size`)** | `64` (along input `K`) | Any integer `> 0` | Standard outlier containment; `128` supported for lower scale overhead |
@@ -125,11 +125,11 @@ For tile `p` and input column `k ∈ [0, K)`:
 
 | Mode | `k_bits` | `state_bits` | Bits / Tile-Col | `tile_bytes(256)` | Code bpw (full tile) |
 |---|---:|---:|---:|---:|---:|
-| `trellis_1p0` | 2 | 10 | 266 | **34 B** | 1.063 bpw |
-| `trellis_1p5` | 3 | 9 | 393 | **50 B** | 1.563 bpw |
-| `trellis_2p0` | 4 | 8 | 520 | **65 B** | 2.031 bpw |
-| `trellis_2p5` | 5 | 7 | 647 | **81 B** | 2.531 bpw |
-| `trellis_3p0` | 6 | 6 | 774 | **97 B** | 3.031 bpw |
+| `1bit` | 2 | 10 | 266 | **34 B** | 1.063 bpw |
+| `1.5bit` | 3 | 9 | 393 | **50 B** | 1.563 bpw |
+| `2bit` | 4 | 8 | 520 | **65 B** | 2.031 bpw |
+| `2.5bit` | 5 | 7 | 647 | **81 B** | 2.531 bpw |
+| `3bit` | 6 | 6 | 774 | **97 B** | 3.031 bpw |
 
 *(For `group_size=64` with `uint8_row` scales, add `~0.141 bpw` for `K >= 1024`; with `group_size=128`, add `~0.078 bpw`.)*
 

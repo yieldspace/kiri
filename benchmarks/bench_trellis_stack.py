@@ -279,7 +279,7 @@ def main() -> None:
     m_1p5 = copy.deepcopy(base_4_15).eval().to(dev)
     quantize_blocks_asymmetric(
         m_1p5, "encoder.layers", _calib_fn,
-        default="trellis_1p5", rules=bulk_rules, damp_rel=0.01, intra_block=True,
+        default="1.5bit", rules=bulk_rules, damp_rel=0.01, intra_block=True,
         group_size=64, fwht_block_size=128, scale_quant="uint8_row",
         trellis_L=12, trellis_codebook="ih4", trellis_tile_n=256, device=dev,
     )
@@ -320,7 +320,7 @@ def main() -> None:
     m_1p0 = copy.deepcopy(base_4_1).eval().to(dev)
     quantize_blocks_asymmetric(
         m_1p0, "encoder.layers", _calib_fn,
-        default="trellis_1p0", rules=bulk_rules, damp_rel=0.01, intra_block=True,
+        default="1bit", rules=bulk_rules, damp_rel=0.01, intra_block=True,
         group_size=64, fwht_block_size=128, scale_quant="uint8_row",
         trellis_L=12, trellis_codebook="ih4", trellis_tile_n=256, device=dev,
     )

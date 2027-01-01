@@ -60,7 +60,7 @@ def test_lut_and_decode_parity(L: int, codebook_mode: str) -> None:
     assert float((dec_py_u8 - dec_cpp_u8).abs().max().item()) < 1e-5
 
 
-@pytest.mark.parametrize("mode", ["trellis_1p0", "trellis_1p5", "trellis_2p0", "trellis_2p5", "trellis_3p0"])
+@pytest.mark.parametrize("mode", ["1bit", "1.5bit", "2bit", "2.5bit", "3bit"])
 @pytest.mark.parametrize("shape", [(31, 63), (64, 130), (257, 128), (300, 65)])
 def test_output_axis_roundtrip(mode: str, shape: tuple[int, int]) -> None:
     torch.manual_seed(123)
@@ -86,7 +86,7 @@ def test_physical_bytes_exact() -> None:
         for scale_quant in ("f16", "uint8_row"):
             for sp_frac in (0.0, 0.0025):
                 spec = make_trellis_spec(
-                    "trellis_1p5", L=12, group_size=64, scale_quant=scale_quant,
+                    "1.5bit", L=12, group_size=64, scale_quant=scale_quant,
                     tile_n=256, sparse_outlier_frac=sp_frac
                 )
                 mod, res = TrellisVQLinear.from_linear(lin, spec, scale_refit_sweeps=1)
@@ -103,9 +103,9 @@ def test_gaussian_rd_beats_e8() -> None:
     var = float(w.pow(2).mean().item())
 
     for t_mode, e_mode, e_bpb in [
-        ("trellis_1p0", "e8_1p0", 8),
-        ("trellis_1p5", "e8_1p5", 12),
-        ("trellis_2p0", "e8_2p0", 16),
+        ("1bit", "e8_1p0", 8),
+        ("1.5bit", "e8_1p5", 12),
+        ("2bit", "e8_2p0", 16),
     ]:
         e_spec = SeedVQSpec(
             mode=e_mode, block_dim=8, bits_per_block=e_bpb,
@@ -147,7 +147,7 @@ def test_anisotropic_obq_beats_e8() -> None:
     e_sqnr = 10.0 * math.log10(y_norm / e_err)
 
     ts = make_trellis_spec(
-        "trellis_1p5", L=12, codebook_mode="ih4", group_size=64,
+        "1.5bit", L=12, codebook_mode="ih4", group_size=64,
         scale_quant="uint8_row", use_fwht=True, fwht_block_size=128, tile_n=256, act_order=True
     )
     t_res = encode_trellis_vq_obq(w, ts, L_gram=L_g, gram_raw=g, scale_refit_sweeps=2, rtn_guard=False)
@@ -172,7 +172,7 @@ def test_asymmetric_obq_exact() -> None:
     c_mat = x.T @ x_hat
     w_star, L_hat = compute_asymmetric_target(w, g_hat, c_mat, damp_rel=0.01)
 
-    spec = make_trellis_spec("trellis_1p5", L=12, group_size=64, scale_quant="uint8_row", use_fwht=True, tile_n=32)
+    spec = make_trellis_spec("1.5bit", L=12, group_size=64, scale_quant="uint8_row", use_fwht=True, tile_n=32)
     y_true = x @ w.T
     L_sym = _safe_cholesky(g_hat + 0.01 * torch.diagonal(g_hat).mean() * torch.eye(K, dtype=torch.float64))
     res_sym = encode_trellis_vq_obq(w, spec, L_gram=L_sym, gram_raw=g_hat)
@@ -195,8 +195,8 @@ def test_trellis_linear_forward_and_sparse() -> None:
         lin.weight[33, 64] = -110.0
         lin.weight[61, 12] = 120.0
 
-    spec_no_sp = make_trellis_spec("trellis_1p0", L=12, group_size=64, use_fwht=True, sparse_outlier_frac=0.0)
-    spec_sp = make_trellis_spec("trellis_1p0", L=12, group_size=64, use_fwht=True, sparse_outlier_frac=0.0025)
+    spec_no_sp = make_trellis_spec("1bit", L=12, group_size=64, use_fwht=True, sparse_outlier_frac=0.0)
+    spec_sp = make_trellis_spec("1bit", L=12, group_size=64, use_fwht=True, sparse_outlier_frac=0.0025)
 
     _, res_no_sp = TrellisVQLinear.from_linear(lin, spec_no_sp)
     mod_sp, res_sp = TrellisVQLinear.from_linear(lin, spec_sp)

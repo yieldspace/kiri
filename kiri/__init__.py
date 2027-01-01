@@ -44,6 +44,10 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "make_trellis_spec": ("kiri.trellis_vq", "make_trellis_spec"),
     "encode_trellis_vq_obq": ("kiri.trellis_vq", "encode_trellis_vq_obq"),
     "compute_asymmetric_target": ("kiri.trellis_vq", "compute_asymmetric_target"),
+    "TrellisAllocationReport": ("kiri.rate_alloc", "TrellisAllocationReport"),
+    "allocate_trellis_rates": ("kiri.rate_alloc", "allocate_trellis_rates"),
+    "collect_output_fisher": ("kiri.rate_alloc", "collect_output_fisher"),
+    "linear_mode_bytes": ("kiri.rate_alloc", "linear_mode_bytes"),
     # C++23 Optimizer & Frontend API
     "KiriOptimizer": ("kiri.optimizer", "KiriOptimizer"),
     "collect_graph_pgo": ("kiri.optimizer", "collect_graph_pgo"),

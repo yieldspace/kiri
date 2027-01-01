@@ -60,9 +60,9 @@ See [cli_reference.md](./references/cli_reference.md) for every subcommand optio
 
 | Goal | Primary CLI Flags | Primary `kiri.Recipe` / SDK Levers |
 |---|---|---|
-| Shrink model size | `--precision`, `--embed-precision`, `--size-budget`, `--scale-quant uint8_row`, `--entropy-weight` | `default="1bit".."4bit"`, `scale_quant="uint8_row"`, `ecvq_lambda=...`, `.cross_residual(...)` |
-| Reduce latency / compute | `--goal speed`, `--fuse-siblings`, `--optimize-conv`, `--prune-width`, `--prune-conv`, `--skip-blocks`, `--fp16`, `--batch-size` | Choose decode-fast modes (`4bit`, `8bit`, `1bit`), export tight `max_dims` |
-| Preserve accuracy at low bits | `--calib`, `--layer-rules`, `--protect`, `--group-size 64`, `--residual-rank`, `--quant-effort max` | `calibrate=...` (Cholesky OBQ), `rules={...}`, `.polish(...)`, custom/perceptual losses |
+| Shrink model size | `--precision`, `--embed-precision`, `--size-budget`, `--scale-quant uint8_row`, `--entropy-weight` | `default="1bit".."3bit"` (Col-Trellis for `nn.Linear`, E8 for embeddings), `zipf_4_1`..`zipf_2.5_1.5`, `budget_like_mode` / `budget_bpw` / `budget_bytes`, `scale_quant="uint8_row"`, `ecvq_lambda=...`, `.cross_residual(...)` |
+| Reduce latency / compute | `--goal speed`, `--fuse-siblings`, `--optimize-conv`, `--prune-width`, `--prune-conv`, `--skip-blocks`, `--fp16`, `--batch-size` | Col-Trellis (`1bit`–`3bit`) uses hardware GEMM on CUDA/Metal for `M >= 16`; prefer `e8-1bit`..`e8-3bit` when `M=1` GEMV latency dominates; C++23 `SharedFwhtPass` hoists FWHT across sibling `e8_linear` and `trellis_linear` ops; `4bit`/`8bit` for fast integer decode |
+| Preserve accuracy at low bits | `--calib`, `--layer-rules`, `--protect`, `--group-size 64`, `--residual-rank`, `--quant-effort max` | `budget_like_mode=...` + `fisher_fn=...` (`kl_gn` 2D sensitivity-driven mixed-rate allocation), `asymmetric_blocks=...` (lockstep teacher/student OBQ), `refine_trellis_codes(...)`, selective `lrq_rank`, `calibrate=...`, `.polish(...)` |
 | Minimize peak runtime memory | `--scale-quant uint8_row`, `-O Os` / `-O Oz`, tight `max_dims`, `--target` | Deduplicated shared weights, `kiri.physical_size_breakdown(...)` |
 
 ## 3. Minimal Generic Examples
@@ -111,15 +111,21 @@ import kiri
 recipe = (
     kiri.Recipe(model, name="my-model")
     .quantize(
-        default="2.5bit",
+        default="1.5bit",  # Col-Trellis default for nn.Linear (e8-1.5bit for explicit E8)
         rules={
-            "*attn*": "4bit",
             "*blocks.0.*": "4bit",
-            "*embed*": "2bit",
+            "*embed*": "zipf_4_1",  # or "2bit" (E8 for nn.Embedding)
         },
         group_size=64,
         scale_quant="uint8_row",
         calibrate=lambda m: [m(x) for x in calib_batches],
+        # Optional: 2D sensitivity-driven mixed-rate allocation (KL-GN Fisher + input Gram)
+        # budget_like_mode="1.5bit",
+        # rate_candidates=("1bit", "1.5bit", "2bit", "2.5bit"),
+        # fisher_fn=lambda m: (m(x) for x in calib_batches),
+        # fisher_mode="kl_gn",
+        # Optional: sequential error-absorbing OBQ over a block stack
+        # asymmetric_blocks="encoder.layers",
     )
     # Optional: share weights between two highly correlated submodules (cos >= 0.75)
     # .cross_residual(target=model.branch_b, base=model.branch_a, delta_mode="1bit",
@@ -159,8 +165,10 @@ report = recipe.export(
 ## 4. General Design Principles
 
 - **Remove redundancy before cutting precision on critical layers.** Apply `--scale-quant uint8_row` on `1bit`–`3bit` layers, ensure shared/tied weights are deduplicated, and consider `.cross_residual(...)` when two submodules share strongly correlated weights (cosine similarity ≥ 0.75).
-- **Allocate bits by error amplification and parameter share.** Boundary layers, attention/conditioning projections, and final output stages typically amplify quantization error most; keep them at higher precision (`4bit`, `8bit`, or `fp16`) and reclaim budget from large bulk intermediate layers (`2bit`–`3bit`).
-- **Use calibration whenever compressing to ≤ 4 bits.** Uncalibrated round-to-nearest treats all input channels equally; activation-calibrated OBQ (`--calib` / `calibrate=`) compensates error along high-variance input directions.
+- **Allocate bits with 2D sensitivity (`kl_gn` Fisher + input Gram).** Boundary layers, attention/conditioning projections, and final output stages typically amplify quantization error most; keep them at higher precision (`4bit`, `8bit`, or `fp16`) and reclaim budget from bulk intermediate layers. For sub-2-bit bulk stacks, prefer `collect_output_fisher(..., mode="kl_gn")` + `allocate_trellis_rates` (or `Recipe.quantize(budget_like_mode=..., fisher_fn=...)`): pairing output Fisher with input Gram avoids forward-only Hessian scale bias and significantly improves held-out KL/Brier at the exact same byte budget. Staying on a pure Col-Trellis candidate ladder (`("1bit", "1.5bit", "2bit", "2.5bit")`) is often stronger than spending tight budget on isolated `4bit` layers.
+- **Use canonical mode names (`1bit`–`3bit` = Col-Trellis for `nn.Linear`, `e8-1bit`–`e8-3bit` = explicit E8).** Embeddings, `cross_residual`, and the C++23 CLI still use E8 for `1bit`–`3bit`, and `zipf_4_1`..`zipf_2.5_1.5` handle frequency-split embeddings. Legacy aliases (`trellis_1p0`..`trellis_3p0`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`) have been removed and raise `ValueError`.
+- **Use `lrq_rank` selectively, not uniformly on small calibration sets.** Adding a uniform low-rank residual (`lrq_rank=16`) to every `1bit` Col-Trellis layer can cut worst-case `max_kl` outlier spikes in half, but on small calibration sets it can overfit and degrade mean KL/agreement (and add eager matmul cost) compared to Fisher-guided mixed-rate allocation. Prefer mixed-rate allocation first, and reserve LRQ for targeted high-outlier layers with sufficient calibration data.
+- **Use calibration whenever compressing to ≤ 4 bits.** Uncalibrated round-to-nearest treats all input channels equally; activation-calibrated OBQ (`--calib` / `calibrate=`) compensates error along high-variance input directions. For deep sequential stacks at `1bit`–`1.5bit`, use `asymmetric_blocks=...` (`quantize_blocks_asymmetric`) so downstream blocks absorb upstream quantization error.
 - **Optimize the metric that matters.** Uniform MSE can hide perceptual or slice-level regressions. When polishing, align `loss_fn` with the downstream metric (for example, weighted spectral or sensitivity-weighted losses) and always guard with a held-out `val_fn`.
 - **Quantize multi-stage graphs upstream → downstream.** When a model consists of sequential stages, finalize each upstream stage before calibrating the next so downstream layers adapt to the actual quantized activation distribution.
 

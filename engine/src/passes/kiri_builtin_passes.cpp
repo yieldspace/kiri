@@ -475,9 +475,10 @@ public:
 
         for (OpId oid : fn.op_order) {
             const OpNode* op = fn.get_op(oid);
-            if (!op || !op->alive || op->op != "e8_linear" || op->inputs.empty()) continue;
+            if (!op || !op->alive || (op->op != "e8_linear" && op->op != "trellis_linear") || op->inputs.empty()) continue;
             if (op->attrs.get_bool("pre_rotated", false)) continue;
             if (op->weights.contains("lrq_u") || op->weights.contains("lrq_v")) continue;
+            if (op->weights.contains("sp_row_ptr") || op->weights.contains("sp_vals")) continue;
             auto sit = op->weights.find("fwht_signs");
             if (sit == op->weights.end()) continue;
             const WeightTensor* sw = ctx.weights->find(sit->second);
@@ -532,7 +533,7 @@ public:
             changed = true;
             ctx.remarks.push_back(PassRemark{
                 RemarkKind::Applied, "shared-fwht", fn.name, fid, "shared_fwht",
-                "hoisted shared FWHT across " + std::to_string(oids.size()) + " e8_linear ops", 0.0, 0
+                "hoisted shared FWHT across " + std::to_string(oids.size()) + " linear ops", 0.0, 0
             });
         }
         return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

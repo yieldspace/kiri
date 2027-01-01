@@ -115,6 +115,7 @@ public:
         // Linear / quantized / compiled layers
         reg("linear", lin_fused);
         reg("e8_linear", lin_fused);
+        reg("trellis_linear", lin_fused);
         reg("w4_linear", lin_fused);
         reg("w8_linear", lin_fused);
         reg("shared_fwht", pure);

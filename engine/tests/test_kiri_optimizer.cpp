@@ -1318,6 +1318,84 @@ void test_fast_cholesky_obq_ecvq_shared_fwht_and_fuse_siblings() {
         for (float fv : out) CHECK(std::isfinite(fv));
     }
 
+    // 2b. SharedFwhtPass also hoists shared_fwht across sibling trellis_linear ops,
+    //     while skipping any trellis_linear with CSR sparse outliers (sp_row_ptr / sp_vals).
+    {
+        WeightStore ws;
+        const int D = 64;
+        std::vector<uint8_t> codes(128, 0);
+        std::vector<uint8_t> scales(D, 128);
+        std::vector<uint16_t> srow(D, 0x3C00);
+        std::vector<int8_t> signs(D, 1);
+        std::vector<int32_t> sp_rp(D + 1, 0);
+        std::vector<uint16_t> sp_ci = {0};
+        std::vector<uint16_t> sp_v = {0x3C00};
+        auto make_wt = [](KiriDType dt, std::vector<int64_t> sh, const void* ptr, size_t nbytes) {
+            WeightTensor wt;
+            wt.dtype = dt;
+            wt.shape = std::move(sh);
+            wt.data.resize(nbytes);
+            std::memcpy(wt.data.data(), ptr, nbytes);
+            return wt;
+        };
+        std::string s_key = ws.add_unique("shared.signs", make_wt(KIRI_DTYPE_I8, {D}, signs.data(), signs.size()));
+        auto add_trellis = [&](const std::string& pfx, bool sparse) {
+            OpNode op;
+            op.op = "trellis_linear";
+            op.weights["codes"] = ws.add_unique(pfx + ".codes", make_wt(KIRI_DTYPE_U8, {128}, codes.data(), codes.size()));
+            op.weights["scales"] = ws.add_unique(pfx + ".scales", make_wt(KIRI_DTYPE_U8, {D, 1}, scales.data(), scales.size()));
+            op.weights["scale_row"] = ws.add_unique(pfx + ".scale_row", make_wt(KIRI_DTYPE_F16, {D}, srow.data(), srow.size() * 2));
+            op.weights["fwht_signs"] = s_key;
+            if (sparse) {
+                op.weights["sp_row_ptr"] = ws.add_unique(pfx + ".sp_rp", make_wt(KIRI_DTYPE_I32, {D + 1}, sp_rp.data(), sp_rp.size() * 4));
+                op.weights["sp_col_idx"] = ws.add_unique(pfx + ".sp_ci", make_wt(KIRI_DTYPE_U16, {1}, sp_ci.data(), sp_ci.size() * 2));
+                op.weights["sp_vals"] = ws.add_unique(pfx + ".sp_v", make_wt(KIRI_DTYPE_F16, {1}, sp_v.data(), sp_v.size() * 2));
+            }
+            json_set(op.attrs, "L", make_json_int(12));
+            json_set(op.attrs, "V", make_json_int(2));
+            json_set(op.attrs, "k_bits", make_json_int(3));
+            json_set(op.attrs, "tile_n", make_json_int(256));
+            json_set(op.attrs, "group_size", make_json_int(64));
+            json_set(op.attrs, "codebook_mode", make_json_string("ih4"));
+            json_set(op.attrs, "fwht_block_size", make_json_int(D));
+            json_set(op.attrs, "pre_rotated", make_json_bool(false));
+            return op;
+        };
+        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {1, 4, D});
+        TensorId o1 = add_f32_tensor(fn, "o1", {1, 4, D});
+        TensorId o2 = add_f32_tensor(fn, "o2", {1, 4, D});
+        TensorId o3 = add_f32_tensor(fn, "o3", {1, 4, D});
+        TensorId o12 = add_f32_tensor(fn, "o12", {1, 4, D});
+        TensorId y = add_f32_tensor(fn, "y", {1, 4, D});
+        fn.input_ids = {x}; fn.output_ids = {y};
+        OpNode t1 = add_trellis("t1", false); t1.inputs = {x}; t1.outputs = {o1};
+        OpNode t2 = add_trellis("t2", false); t2.inputs = {x}; t2.outputs = {o2};
+        OpNode t3 = add_trellis("t3", true);  t3.inputs = {x}; t3.outputs = {o3};
+        mod.weights = ws;
+        OpNode a1; a1.op = "add"; a1.inputs = {o1, o2}; a1.outputs = {o12};
+        OpNode a2; a2.op = "add"; a2.inputs = {o12, o3}; a2.outputs = {y};
+        fn.append_op(t1); fn.append_op(t2); fn.append_op(t3); fn.append_op(a1); fn.append_op(a2);
+        mod.functions = {fn};
+
+        auto pipe = pass_reg.parse_pipeline("shared-fwht");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, false, op_reg);
+        if (!rep.has_value()) { std::cerr << "2b error: " << rep.error() << "\n"; }
+        CHECK(rep.has_value());
+        int n_shared = 0, n_pre_rot = 0, n_sparse_untouched = 0;
+        for (OpId oid : mod.functions[0].op_order) {
+            const auto* op = mod.functions[0].get_op(oid);
+            if (op->op == "shared_fwht") ++n_shared;
+            if (op->op == "trellis_linear") {
+                if (op->attrs.get_bool("pre_rotated", false)) ++n_pre_rot;
+                else if (op->weights.contains("sp_row_ptr")) ++n_sparse_untouched;
+            }
+        }
+        CHECK(n_shared == 1 && n_pre_rot == 2 && n_sparse_untouched == 1);
+    }
+
     // 3. Pre-quantization horizontal-linear-fuse preserves pgo_key for OBQ + ECVQ + effort=fast
     {
         IRModule mod = make_qkv_mod(64);

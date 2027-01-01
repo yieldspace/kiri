@@ -168,7 +168,7 @@ def run_synthetic_benchmark() -> List[Dict[str, Any]]:
 
         for L, cb in [(10, "gauss_inv"), (12, "gauss_inv"), (12, "ih4")]:
             ts = make_trellis_spec(
-                f"trellis_{tag}", L=L, codebook_mode=cb,
+                _rate_mode(tag), L=L, codebook_mode=cb,
                 group_size=64, scale_quant="uint8_row", use_fwht=False, tile_n=256,
             )
             t0 = time.perf_counter()
@@ -184,6 +184,13 @@ def run_synthetic_benchmark() -> List[Dict[str, Any]]:
             })
             print(f"  ColTrellis_{tag} L={L} {cb:<9s} bpw={tbpw:.3f}  SQNR={tsqnr:5.2f} dB ({tsqnr - esqnr:+.2f})  MSE={tmse:.5f}  {tt_ms:6.1f} ms", flush=True)
     return rows
+
+
+_RATE_TAG_TO_MODE = {"1p0": "1bit", "1p5": "1.5bit", "2p0": "2bit", "2p5": "2.5bit", "3p0": "3bit"}
+
+
+def _rate_mode(tag: str) -> str:
+    return _RATE_TAG_TO_MODE[tag]
 
 
 def run_anisotropic_benchmark() -> List[Dict[str, Any]]:
@@ -212,7 +219,7 @@ def run_anisotropic_benchmark() -> List[Dict[str, Any]]:
         esqnr = 10.0 * math.log10(y_norm / float(((ed @ g) * ed).sum().item()))
 
         ts = make_trellis_spec(
-            f"trellis_{tag}", L=12, codebook_mode="ih4", group_size=64,
+            _rate_mode(tag), L=12, codebook_mode="ih4", group_size=64,
             scale_quant="uint8_row", use_fwht=True, fwht_block_size=128, tile_n=256, act_order=True,
         )
         t0 = time.perf_counter()
@@ -358,7 +365,7 @@ def _quantize_bulk_symmetric(
                 setattr(parent, attr, q_mod)
             else:
                 spec_t = make_trellis_spec(
-                    f"trellis_{rate}",
+                    _rate_mode(rate),
                     L=L,
                     codebook_mode=codebook_mode,
                     group_size=64,
@@ -387,7 +394,7 @@ def _quantize_bulk_asymmetric_lockstep(
     """Lockstep sequential layer-by-layer Asymmetric OBQ (X_hat propagation)."""
     t0 = time.perf_counter()
     spec_t = make_trellis_spec(
-        f"trellis_{rate}",
+        _rate_mode(rate),
         L=L,
         codebook_mode=codebook_mode,
         group_size=64,

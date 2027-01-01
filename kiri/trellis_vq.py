@@ -178,17 +178,17 @@ def get_trellis_lib() -> ctypes.CDLL:
 DEFAULT_TRELLIS_SEED = 0x5452454C  # "TREL"
 
 _MODE_TO_KBITS: Dict[str, int] = {
-    "trellis_1p0": 2,
-    "trellis_1p5": 3,
-    "trellis_2p0": 4,
-    "trellis_2p5": 5,
-    "trellis_3p0": 6,
+    "1bit": 2,
+    "1.5bit": 3,
+    "2bit": 4,
+    "2.5bit": 5,
+    "3bit": 6,
 }
 
 
 @dataclass(frozen=True)
 class TrellisVQSpec:
-    mode: str = "trellis_2p0"
+    mode: str = "2bit"
     L: int = 12
     V: int = 2
     k_bits: int = 4
@@ -245,13 +245,14 @@ def make_trellis_spec(
     act_order: bool = True,
     sparse_outlier_frac: float = 0.0,
 ) -> TrellisVQSpec:
-    if mode not in _MODE_TO_KBITS:
+    canon = str(mode).strip().lower()
+    if canon not in _MODE_TO_KBITS:
         raise ValueError(f"Unknown Trellis mode {mode!r}; choose from {sorted(_MODE_TO_KBITS)}")
     return TrellisVQSpec(
-        mode=mode,
+        mode=canon,
         L=L,
         V=2,
-        k_bits=_MODE_TO_KBITS[mode],
+        k_bits=_MODE_TO_KBITS[canon],
         codebook_mode=codebook_mode,
         seed=seed,
         group_size=group_size,

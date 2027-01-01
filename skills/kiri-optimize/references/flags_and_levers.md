@@ -15,18 +15,23 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 | `fp16` | Dense IEEE FP16 | 16 | Fast matmul on GPU/Metal tensor cores; 2× smaller than FP32 | Near-lossless baseline for sensitive heads, boundary layers, or final decoder stages |
 | `8bit` | Symmetric integer group quant | ~8.1–8.25 | Fast unpack + integer/FP dot product; ~4× smaller than FP32 | Very low distortion; safe default for accuracy-critical projections |
 | `4bit` | Symmetric integer group quant | ~4.1–4.25 | Strong balance of fast integer decode and compact size | Standard high-quality choice for attention, boundary layers, and sensitive MLPs |
-| `3bit` | E8 lattice vector quant | ~3.1–3.25 | Slightly heavier lattice lookup than `4bit`, smaller footprint | Bridge between `4bit` and `2.5bit` for moderately sensitive linear/embedding layers |
-| `2.5bit` | E8 lattice vector quant | ~2.6–2.75 | Memory-bandwidth friendly at small batch sizes | Workhorse mode for bulk intermediate MLP/FFN layers |
-| `2bit` | E8 lattice vector quant | ~2.1–2.25 | Very compact; benefits strongly from OBQ + polish | Error-tolerant bulk layers and large vocabulary embedding tables |
-| `1.5bit` | E8 lattice vector quant | ~1.6–1.75 | Extreme compression; sensitive to outliers | Secondary/conditioning layers, embeddings with redundancy, or aggressive budgets |
-| `1bit` | E8 lattice vector quant (`k=2`) | ~1.1–1.25 | Fast L1-resident 256-entry lookup (`1 uint8 / 8 weights`, zero bit-unpacking) | Ultra-compact layers, heavily redundant weights, or `.cross_residual(...)` delta branches |
+| `3bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~3.1–3.25 | Hardware GEMM on CUDA/Metal (`M >= 16`); higher distortion headroom below `4bit` | Bridge between `4bit` and `2.5bit` for moderately sensitive linear/embedding layers |
+| `2.5bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.6–2.75 | Hardware GEMM on CUDA/Metal (`M >= 16`); strong rate-distortion balance | Workhorse mode for bulk intermediate MLP/FFN layers |
+| `2bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.1–2.25 | Very compact; benefits strongly from OBQ + Fisher allocation + polish | Error-tolerant bulk layers and large vocabulary embedding tables |
+| `1.5bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.6–1.75 | Fast CUDA split-K MMA (`M >= 16`) & Metal `simdgroup_float8x8`; strong at sub-2-bit | Secondary/bulk layers, mixed-rate anchor budget, aggressive compression |
+| `1bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.1–1.25 | Ultra-compact; Col-Trellis best paired with Fisher mixed-rate allocation or asymmetric OBQ | Ultra-compact bulk layers, heavily redundant weights, or `.cross_residual(...)` delta branches |
+| `e8-1bit`..`e8-3bit` | Explicit **E8 lattice vector quant** (`nn.Linear`, Python SDK) | ~1.1–3.25 | Fast `M=1` GEMV (L1-resident 256-entry lookup at `e8-1bit`, zero bit-unpacking) | Use when explicitly opting out of Col-Trellis for `M=1` GEMV latency or legacy E8 compatibility |
+| `zipf_4_1`, `zipf_4_1.5`, `zipf_2.5_1`, `zipf_2.5_1.5` | Frequency-split **ZipfMixedEmbedding** (`nn.Embedding`, Python SDK) | Varies by `zipf_hot_k` | Keeps top-`zipf_hot_k` frequent tokens at higher precision, cold tokens at `1bit`/`1.5bit` | Large vocabulary embeddings when `token_counts` are collected during calibration |
 
 \*Effective bits/weight includes group scale overhead. Using `--group-size 128` reduces overhead (~0.125 bpw with `f16` scales, ~0.06 bpw with `uint8_row`), while `--group-size 64` doubles scale overhead in exchange for noticeably better outlier containment.
 
-### Integer Group Quantization (`4bit`, `8bit`) vs. Lattice Quantization (`1bit`–`3bit`)
+> **Canonical naming only:** Legacy aliases (`trellis_1p0`..`trellis_3p0`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`, etc.) have been removed and raise `ValueError`. Always use `1bit`..`3bit`, `e8-1bit`..`e8-3bit`, `4bit`, `8bit`, `fp16`, `keep`, or `zipf_*`.
+
+### Integer Group Quantization (`4bit`, `8bit`) vs. Col-Trellis (`1bit`–`3bit`) vs. Explicit E8 (`e8-1bit`–`e8-3bit`)
 
 - **`4bit` / `8bit`** store independent scalar quantized integers per weight. They preserve sharp per-weight outliers well and decode very cheaply, making them ideal for error-amplifying layers.
-- **`1bit`–`3bit`** use **E8 lattice vector quantization** (optionally rotated with Walsh-Hadamard transform `FWHT`). Encoding 8 weights jointly dramatically improves rate-distortion below 4 bits compared to scalar rounding, especially when combined with Hessian-guided OBQ and `scale_quant="uint8_row"`.
+- **`1bit`–`3bit` (Col-Trellis v1 default for `nn.Linear`)** encode weights with an output-axis bitshift-trellis (`L=12`, `ih4` codebook, column activation-order permutation, optional `FWHT` rotation), achieving much lower quantization distortion than scalar rounding or E8 at sub-2-bit budgets. On CUDA (`M >= 16`, warp-level split-K Tensor Core MMA) and Apple Metal (`M >= 16`, `simdgroup_float8x8`), Col-Trellis runs faster than or close to E8 with far lower numerical error.
+- **`e8-1bit`–`e8-3bit` (explicit E8 lattice)** use 8D E8 lattice vector quantization (also the default for `nn.Embedding`, `cross_residual`, and the C++23 CLI). Prefer explicit E8 on `nn.Linear` only when `M=1` GEMV latency dominates or when targeting E8-only backends.
 
 ---
 
@@ -47,7 +52,7 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 | `--min-quant-params N` | Integer (default: `256`) | Minimum parameter count required to quantize a layer. Skips tiny projections where scale/metadata overhead exceeds savings. |
 | `--no-obq` | Flag | Disables Hessian-guided Optimal Brain Quantization error compensation (falls back to faster but less accurate RTN). |
 | `--no-fwht` | Flag | Disables Fast Walsh-Hadamard rotation before `1bit`–`3bit` lattice encoding. Only disable for diagnostics or layers with strongly axis-aligned structure. |
-| `--no-shared-fwht` | Flag | Disables hoisting a shared FWHT input rotation across sibling linears that share the same input tensor. |
+| `--no-shared-fwht` | Flag | Disables C++23 `SharedFwhtPass` hoisting of a shared FWHT input rotation across sibling `e8_linear` / `trellis_linear` ops that share the same input tensor (CSR sparse-outlier ops are automatically skipped). |
 | `--fp16` | Flag | Runs absmax-guarded mixed-precision lowering (`graph-mixed-precision`) to FP16 while keeping norms, softmax, and graph I/O in FP32. |
 
 ---
@@ -102,21 +107,77 @@ Use `kiri.kit` (re-exported at top-level `import kiri`) when you want programmat
 
 ```python
 recipe.quantize(
-    default="2.5bit",
-    rules={"*attn*": "4bit", "*blocks.0.*": "4bit", "*embed*": "2bit"},
+    default="1.5bit",
+    rules={"*blocks.0.*": "4bit", "*embed*": "zipf_4_1"},
     calibrate=lambda m: [m(x) for x in calib_batches],
     group_size=64,
     fwht_block_size=128,
     scale_quant="uint8_row",
     ecvq_lambda=0.0,
     min_in_features=16,
+    # KIRI-Trellis v1 options (nn.Linear default for 1bit..3bit)
+    trellis_L=12,
+    trellis_codebook="ih4",
+    trellis_tile_n=256,
+    sparse_outlier_frac=0.0,
+    # Low-rank residual (LRQLinear) for Trellis/quantized linears
+    lrq_rank=0,
+    lrq_bits=8,
+    # Sequential error-absorbing OBQ over a block stack (Recipe.quantize)
+    asymmetric_blocks=None,
+    asymmetric_damp=0.01,
+    # Frequency-split embeddings
+    zipf_hot_k=4096,
+    # Sensitivity-driven mixed-rate allocation (Recipe.quantize)
+    budget_bytes=None,       # specify at most one of budget_bytes / budget_bpw / budget_like_mode
+    budget_bpw=None,
+    budget_like_mode=None,
+    rate_candidates=("1bit", "1.5bit", "2bit", "2.5bit"),
+    fisher_fn=None,
+    fisher_mode="kl_gn",     # "kl_gn" | "mse_gn" | "loss"
+    fisher_probes=4,
+    allocation_mode="analytical",  # "analytical" | "empirical"
 )
 ```
 
-- `calibrate` runs forward hooks via `kiri.collect_grams` to estimate input Gram matrices $E[x^T x]$ for Cholesky OBQ. When omitted, quantization runs without input activation weighting.
+- `calibrate` runs forward hooks via `kiri.collect_grams` to estimate input Gram matrices $E[x^T x]$ for Cholesky OBQ (and `collect_token_counts` when a `zipf_*` embedding rule is present). When omitted, quantization runs without input activation weighting.
 - **Rule precedence**: `fnmatchcase` matching in dictionary insertion order; **later matching rules win** (place broad defaults first, specific overrides last).
 - `fwht_block_size` automatically halves down to `>= 8` when `in_features` is not divisible by the requested block size.
 - `min_in_features` skips tiny projections (`< 16` by default) where quantization overhead outweighs savings.
+- **`lrq_rank` / `lrq_bits` (`LRQLinear` with `TrellisVQSpec`)**: adds a quantized low-rank residual branch to absorb dominant error. In empirical testing on `1bit` Col-Trellis, applying `lrq_rank=16` uniformly across every layer cut worst-case `max_kl` spikes by >50%, but overfit mean KL/agreement on small calibration sets (and added eager matmul latency) compared to Fisher-guided mixed-rate allocation. Use `lrq_rank` selectively on high-outlier layers with broad calibration data rather than uniformly across an entire stack.
+
+### Mixed-Rate Allocation (`kiri.collect_output_fisher`, `kiri.allocate_trellis_rates`)
+
+```python
+grams = kiri.collect_grams(model, calib_fn)
+fisher = kiri.collect_output_fisher(
+    model,
+    lambda m: (m(x) for x in calib_batches),
+    mode="kl_gn",      # "kl_gn" (softmax KL Gauss-Newton) | "mse_gn" | "loss"
+    num_probes=4,
+)
+report = kiri.allocate_trellis_rates(
+    model,
+    budget_like_mode="1.5bit",   # or budget_bytes=... / budget_bpw=...
+    candidates=("1bit", "1.5bit", "2bit", "2.5bit"),
+    grams=grams,
+    output_fisher=fisher,
+    fixed_rules={"*blocks.0.*": "4bit"},
+    distortion_mode="analytical",  # or "empirical"
+    group_size=64,
+    scale_quant="uint8_row",
+)
+# report is TrellisAllocationReport(rules, bytes_by_layer, rate_histogram, avg_bpw, ...)
+```
+
+- **Why `kl_gn` Fisher matters**: Forward-only input Hessians ignore downstream output scale amplification and can invert layer importance rankings. `kl_gn` estimates the exact diagonal output Fisher via Hutchinson Rademacher probes (zero labels required), weighting each layer's distortion by both input variance and output sensitivity.
+- **Byte accounting**: `kiri.linear_mode_bytes(...)` matches `TrellisVQLinear`, `QuantizedLinear`, and `SeedVQLinear` buffer layouts byte-for-byte, and `allocate_trellis_rates` solves global Pareto / convex-hull Lagrangian + swap repair via `kiri.allocator.allocate_hardware_budget`.
+- **Candidate ladder**: Under tight sub-2-bit budgets, keeping `candidates=("1bit", "1.5bit", "2bit", "2.5bit")` (pure Col-Trellis) often beats adding `4bit`, which can consume too much budget on a single layer.
+
+### Sequential Asymmetric OBQ & Trellis Refinement
+
+- **`kiri.quantize_blocks_asymmetric(model, blocks_attr, run_calib_fn, *, default="1.5bit", rules=None, damp_rel=0.01, intra_block=True, lrq_rank=0, lrq_bits=8, ...)`**: captures per-block `(args, kwargs)` templates from the teacher and quantizes `blocks[0..L-1]` in lockstep `(X_teacher, X_student)` using closed-form error-absorbing targets (`compute_asymmetric_target`). Also invoked automatically when `asymmetric_blocks=...` is passed to `Recipe.quantize(...)`.
+- **`kiri.refine_trellis_codes(module, step_loss_fn, val_loss_fn, *, grams=None, rounds=2, ste_steps=20, scale_steps=30, ste_lr=2e-4, scale_lr=3e-4, grad_accum=2, eval_every=15, ...)`**: alternates STE updates with Viterbi trellis re-encoding and frozen-code scale polish, keeping the best validation snapshot.
 
 ### `Recipe.cross_residual(...)` / `kiri.apply_cross_residual(...)`
 

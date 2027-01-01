@@ -81,7 +81,7 @@ def test_quantize_blocks_asymmetric_beats_or_matches_symmetric() -> None:
         m_asym,
         "layers",
         lambda m: [m(ids, mask=msk) for ids, msk in calib_batches],
-        default="trellis_1p5",
+        default="1.5bit",
         group_size=64,
         fwht_block_size=128,
         damp_rel=0.01,
@@ -94,7 +94,7 @@ def test_quantize_blocks_asymmetric_beats_or_matches_symmetric() -> None:
     grams = kiri.collect_grams(m_sym, lambda m: [m(ids, mask=msk) for ids, msk in calib_batches])
     quantize_model(
         m_sym,
-        default="trellis_1p5",
+        default="1.5bit",
         rules={"emb": "keep", "head": "keep"},
         grams=grams,
         group_size=64,
@@ -166,7 +166,7 @@ def test_trellis_scale_polish_monotonic_zero_jump() -> None:
     grams = kiri.collect_grams(student, lambda m: [m(x) for x in calib])
     quantize_model(
         student,
-        default="trellis_1p5",
+        default="1.5bit",
         rules={"emb": "keep", "head": "keep"},
         grams=grams,
         group_size=64,
@@ -211,7 +211,7 @@ def test_refine_trellis_codes_updates_codes_monotonically() -> None:
     grams = kiri.collect_grams(student, lambda m: [m(x) for x in calib])
     quantize_model(
         student,
-        default="trellis_1p0",
+        default="1bit",
         rules={"emb": "keep", "head": "keep"},
         grams=grams,
         group_size=64,

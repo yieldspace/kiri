@@ -28,7 +28,7 @@ Confirm:
       scales_u8 = [k for k in keys if k.endswith(".scales") and f.get_slice(k).get_dtype() == "U8"]
       print(f"tensors={len(keys)}, uint8_row_scales={len(scales_u8)}")
   ```
-- **Scale format**: when `scale_quant="uint8_row"` is enabled, confirm `.scales` tensors for `1bit`–`3bit` layers are stored as `U8` (paired with FP16 `.scale_row`), not expanded back to `F16`.
+- **Scale format & layer buffers**: when `scale_quant="uint8_row"` is enabled, confirm `.scales` tensors for `1bit`–`3bit` layers (`TrellisVQLinear` and `SeedVQLinear`) are stored as `U8` (paired with FP16 `.scale_row`), not expanded back to `F16`. For `TrellisVQLinear`, confirm packed codes are stored in `.codes` (and for `ZipfMixedEmbedding`, hot/cold embedding splits reflect `zipf_hot_k` and token counts).
 
 ---
 
@@ -67,6 +67,12 @@ kiri bench bundle_out --device auto --generate 64 --prompt 1,2,3,4
 
 Look for `total_cpu_fallback_ops` (should be `0` or minimal on GPU/Metal targets) and `total_arena_bytes` (confirm static arena fits comfortably within target RAM/VRAM).
 
+For `trellis_linear` (KIRI-Trellis v1 `ih4`), native Graph IR parity (`< 1e-4f` vs CPU) and hardware acceleration are supported on:
+- **CPU**: NEON (`vfmaq_f32` FP32 path) / AVX2 / scalar fallback.
+- **Apple Metal**: `simdgroup_float8x8` Trellis GEMM (`M >= 16`).
+- **CUDA**: warp-level split-K Tensor Core MMA (`BM=16, BN=16, BK=16`, zero K-loop barriers, zero shared weight memory) for `M >= 16` (`(tile_n & 15) == 0`, `(group_size & 15) == 0`, `group_size >= 16`).
+- **C++23 `SharedFwhtPass`**: hoists `shared_fwht` across sibling `e8_linear` and `trellis_linear` ops sharing the same input tensor (automatically skips ops with CSR sparse outliers `sp_row_ptr` / `sp_vals`).
+
 ---
 
 ## 3. Diagnostic Matrix
@@ -74,6 +80,8 @@ Look for `total_cpu_fallback_ops` (should be `0` or minimal on GPU/Metal targets
 | Symptom | Likely Cause | Action / Lever |
 |---|---|---|
 | Sudden global accuracy collapse, `NaN`, or `inf` | Unprotected FP16 overflow, bad calibration stats, or broken custom graph op | Disable `--fp16` to isolate; inspect input/output ranges; check `--calib` covers representative inputs; rerun with `--verify-each` |
+| `ValueError: Unsupported quantization mode ...` | Passing a removed legacy alias (`trellis_1p5`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`, etc.) | Switch to canonical names: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit` (Col-Trellis for `nn.Linear`, E8 for embeddings), `e8-1bit`..`e8-3bit` (explicit E8), `4bit`, `8bit`, `fp16`, `keep`, or `zipf_*` |
+| Poor mean KL/agreement at `1bit`–`1.5bit` (even with `lrq_rank`) | Uniform rate allocation wasting bits on insensitive layers, forward-only Hessian bias, or uniform `lrq_rank` overfitting small calibration data | Run `Recipe.quantize(budget_like_mode=..., fisher_fn=..., fisher_mode="kl_gn")` (pure Col-Trellis ladder `1bit`..`2.5bit`) and `asymmetric_blocks=...` before applying `lrq_rank`; keep `lrq_rank` selective for high-outlier layers |
 | Moderate accuracy loss across all outputs | Default bit budget too tight for error-amplifying layers | Raise precision on sensitive layers via `--layer-rules` (e.g. `4bit`/`8bit`); lower `--group-size` from `128` to `64`; add `--residual-rank` on `1bit`–`3bit` layers |
 | Errors concentrated in one stage of a multi-stage model | Upstream quantization shift or one starved stage | Quantize upstream → downstream using actual quantized upstream activations; protect boundary/output layers with `--protect` or `4bit`/`fp16` |
 | `polish_model` prints no `*` improvements (rolls back to `val_init`) | `lr` / `scale_lr_mult` too large for tightly spaced scales, noisy mini-batch loss, or validation mismatch | Lower `lr` (e.g. `5e-5`–`1e-4`), reduce `scale_lr_mult` (`1.5`–`2.5`), increase `grad_accum` (`8`+), and verify `val_fn` is deterministic and held out |

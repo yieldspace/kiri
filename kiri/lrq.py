@@ -39,6 +39,11 @@ from kiri.seed_vq import (
 )
 
 
+from kiri.trellis_vq import (
+    TrellisVQLinear,
+    TrellisVQSpec,
+    encode_trellis_vq_obq,
+)
 from kiri.solvers import _safe_cholesky, dw_causal_svd
 
 
@@ -61,6 +66,16 @@ def _quantize_base_res(
     base_spec: Any,
     scale_refit_sweeps: int,
 ) -> Tuple[Any, torch.Tensor, int]:
+    if isinstance(base_spec, TrellisVQSpec):
+        res_t = encode_trellis_vq_obq(
+            w_target.detach().to(device="cpu", dtype=torch.float32),
+            base_spec,
+            L_gram=L_f.detach().to(device="cpu", dtype=torch.float64),
+            gram_raw=g_raw.detach().to(device="cpu", dtype=torch.float64),
+            scale_refit_sweeps=scale_refit_sweeps,
+            rtn_guard=False,
+        )
+        return res_t, res_t.weight_hat.to(device=w_target.device, dtype=w_target.dtype), int(res_t.fallback_rows)
     if isinstance(base_spec, SeedVQSpec):
         res = encode_seed_vq_block_obq(
             w_target,
@@ -255,8 +270,21 @@ def fit_lrq_linear(
         group_size=group_size,
         scale_refit_sweeps=scale_refit_sweeps,
     )
-    if isinstance(base_spec, SeedVQSpec):
-        base_mod: nn.Module = SeedVQLinear.from_encode_result(res_base, n_in, n_out, base_spec, bias=bias)
+    if isinstance(base_spec, TrellisVQSpec):
+        base_mod: nn.Module = TrellisVQLinear(
+            in_features=n_in,
+            out_features=n_out,
+            spec=base_spec,
+            codes_packed=res_base.codes_packed,
+            scales=res_base.scales,
+            scale_row=res_base.scale_row,
+            bias=bias.detach() if bias is not None else None,
+            sp_row_ptr=res_base.sp_row_ptr,
+            sp_col_idx=res_base.sp_col_idx,
+            sp_vals=res_base.sp_vals,
+        )
+    elif isinstance(base_spec, SeedVQSpec):
+        base_mod = SeedVQLinear.from_encode_result(res_base, n_in, n_out, base_spec, bias=bias)
     else:
         base_mod = QuantizedLinear.from_obq_result(res_base, base_spec, bias=bias)
 
