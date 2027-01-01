@@ -48,10 +48,7 @@ jobs:
           CIBW_ENVIRONMENT_LINUX: "KIRI_OPTIMIZER_NATIVE_ARCH=OFF KIRI_OPTIMIZER_USE_BLAS=OFF PATH=/opt/rh/gcc-toolset-14/root/usr/bin:/opt/rh/gcc-toolset-13/root/usr/bin:$PATH"
           CIBW_ENVIRONMENT_WINDOWS: "KIRI_OPTIMIZER_NATIVE_ARCH=OFF KIRI_OPTIMIZER_USE_BLAS=OFF"
           CIBW_TEST_COMMAND: >
-            python -c "import os, kiri; from kiri.optimizer.native_engine import find_native_optimizer_lib, KiriOptimizer; p = find_native_optimizer_lib(); assert p is not None and '_lib' in str(p), p; opt = KiriOptimizer(); n_p = len(opt.list_passes()); n_t = len(opt.list_targets()); assert n_p > 0 and n_t > 0, (n_p, n_t); kcpp = os.path.join(os.path.dirname(kiri.__file__), 'kernels', 'cpu', 'kiri_cpu_quant_kernels.cpp'); assert os.path.isfile(kcpp), kcpp; print('OK', kiri.__version__, p, f'passes={n_p} targets={n_t}')"
-            && kiri --help > /dev/null
-            && python -m kiri --help > /dev/null
-            && kiri skills --json > /dev/null
+            python -c "import os, subprocess, sys, kiri; from kiri.optimizer.native_engine import find_native_optimizer_lib, KiriOptimizer; p = find_native_optimizer_lib(); assert p is not None and '_lib' in str(p), p; opt = KiriOptimizer(); n_p = len(opt.list_passes()); n_t = len(opt.list_targets()); assert n_p > 0 and n_t > 0, (n_p, n_t); kcpp = os.path.join(os.path.dirname(kiri.__file__), 'kernels', 'cpu', 'kiri_cpu_quant_kernels.cpp'); assert os.path.isfile(kcpp), kcpp; env = {**os.environ, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'}; [subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, env=env) for cmd in (['kiri', '--help'], [sys.executable, '-m', 'kiri', '--help'], ['kiri', 'skills', '--json'])]; print('OK', kiri.__version__, p, f'passes={n_p} targets={n_t}')"
 
       - uses: actions/upload-artifact@v4
         with:
