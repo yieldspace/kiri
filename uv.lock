@@ -652,7 +652,7 @@ requires-dist = [
     { name = "coremltools", marker = "extra == 'apple'", specifier = ">=7.2" },
     { name = "einops", marker = "extra == 'all'", specifier = ">=0.7" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.23" },
-    { name = "kiri-runtime", extras = ["torch"], specifier = ">=0.2.1" },
+    { name = "kiri-runtime", extras = ["torch"], specifier = ">=0.2.2" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "onnx", marker = "extra == 'edge'", specifier = ">=1.15" },
     { name = "onnxruntime", marker = "extra == 'edge'", specifier = ">=1.17" },
@@ -672,18 +672,18 @@ dev = [{ name = "pytest", specifier = ">=7.0" }]
 
 [[package]]
 name = "kiri-runtime"
-version = "0.2.1"
+version = "0.2.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.6.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b6/8f/9985c9f7a9ecc0062378f226f17a25709ebe094f6cdc0b5374d6a5a0ca16/kiri_runtime-0.2.1.tar.gz", hash = "sha256:4f63b9badf475bc9d893428a3e56e38d8cbdfda937e3812e766b7cd3f301cd70", size = 473803, upload-time = "2027-01-01T04:16:31.477Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/eb/f6/794cadad89a0b319a57fd71e5ad456b0a2d11a754a9d4ef95fbc136187a0/kiri_runtime-0.2.2.tar.gz", hash = "sha256:8a34cde3d6189a754d81390082e8988ed35cef89fedd16c85a8bb170a062283d", size = 501046, upload-time = "2027-01-01T09:01:43.763Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/23/62/137aeb7f3d69e5911136f75ccad99790da731e0357145e1a10da7dbac0e0/kiri_runtime-0.2.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:b9bb9ce55d06ce1821aa5700025944aa5dcbdb3df8f4c0aed7b73556e69afa80", size = 595583, upload-time = "2027-01-01T04:16:27.276Z" },
-    { url = "https://files.pythonhosted.org/packages/25/e2/95227710fb5854ef7c82336329c4d19fa8b8dc0f7c62523b06926e37a2f7/kiri_runtime-0.2.1-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0edf5e92bc27ee251311c48f2f246321659a2cf38c582318556637f2cec285c8", size = 568825, upload-time = "2027-01-01T04:16:28.614Z" },
-    { url = "https://files.pythonhosted.org/packages/06/b9/fd3850badc55d97e1636a3ff62ca17edd329d7984b34456ee1a9352420af/kiri_runtime-0.2.1-py3-none-win_amd64.whl", hash = "sha256:d7218241e24e54f8b6a1f231351b711b85cb180308cbc17cf730194fa4d51822", size = 422265, upload-time = "2027-01-01T04:16:30.085Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/74/eaf775be296c9f21555462a373fe2aa590c83989f020085f0b0bf63d309d/kiri_runtime-0.2.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:05c92b1411050c235254080711b079edf558560bf8d644de39ff7611afdafe62", size = 640336, upload-time = "2027-01-01T09:01:39.906Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/37/7c53efb3456734cf2761c2edf123b1a9b37cc0e834c7fed1539905d27e60/kiri_runtime-0.2.2-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:234740af3f4928407f5b424b64ec3554e081ded7b99cfd6b51f0f11a7fdd13f2", size = 598779, upload-time = "2027-01-01T09:01:41.405Z" },
+    { url = "https://files.pythonhosted.org/packages/64/7e/7c05ff32e784fed9cb96b0bd45b7460540bf4577f0545d313548f33ceeb7/kiri_runtime-0.2.2-py3-none-win_amd64.whl", hash = "sha256:c8fe2005e14dc22856fbf92ecbb6d38ceff6f2efb5a795677fbd419a7c1bf007", size = 447598, upload-time = "2027-01-01T09:01:42.544Z" },
 ]
 
 [package.optional-dependencies]
