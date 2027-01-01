@@ -78,7 +78,7 @@ from kiri_runtime import (
     split_e8_2p0_nested,
 )
 
-# Register kiri's arch backends (e.g. haas) and compressed archive loader into
+# Register kiri's checkpoint arch backends and compressed archive loader into
 # kiri_runtime.io.checkpoint, and expose offline save_carved.
 from kiri.checkpoint import save_carved
 from kiri.export import ExportReport, bench_edge, export_coreml, export_onnx

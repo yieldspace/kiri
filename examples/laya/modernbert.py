@@ -154,7 +154,7 @@ class ModernBertLayer(nn.Module):
 
 
 class ModernBertEncoder(nn.Module):
-    """Pure-PyTorch ModernBERT text/caption encoder for Irodori-TTS v5."""
+    """Pure-PyTorch ModernBERT encoder."""
 
     def __init__(self, config: Dict[str, Any]) -> None:
         super().__init__()
@@ -250,22 +250,3 @@ class ModernBertEncoder(nn.Module):
             h = layer(h, full_attn_mask=full_mask, sliding_attn_mask=sliding_mask)
         h = self.final_norm(h)
         return h * mask_bool.unsqueeze(-1).to(dtype=h.dtype)
-
-    def load_from_irodori_state(self, state: Dict[str, torch.Tensor], prefix: str) -> None:
-        """Load weights from `Irodori-TTS-v5-Small` safetensors under `prefix` (e.g. `pretrained_text_backbone.backbone.`)."""
-        p = prefix if prefix.endswith(".") else prefix + "."
-        self.tok_embeddings.weight.data.copy_(state[f"{p}embeddings.tok_embeddings.weight"])
-        self.emb_norm.weight.data.copy_(state[f"{p}embeddings.norm.weight"])
-        self.final_norm.weight.data.copy_(state[f"{p}final_norm.weight"])
-        for i, layer in enumerate(self.layers):
-            lp = f"{p}layers.{i}."
-            if i > 0:
-                layer.attn_norm.weight.data.copy_(state[f"{lp}attn_norm.weight"])
-            layer.attn.Wqkv.weight.data.copy_(state[f"{lp}attn.Wqkv.weight"])
-            layer.attn.Wo.weight.data.copy_(state[f"{lp}attn.Wo.weight"])
-            layer.mlp_norm.weight.data.copy_(state[f"{lp}mlp_norm.weight"])
-            wi = state[f"{lp}mlp.Wi.weight"]
-            w_act, w_gate = wi.chunk(2, dim=0)
-            layer.mlp.w_act.weight.data.copy_(w_act)
-            layer.mlp.w_gate.weight.data.copy_(w_gate)
-            layer.mlp.Wo.weight.data.copy_(state[f"{lp}mlp.Wo.weight"])

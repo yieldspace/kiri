@@ -3,7 +3,7 @@
 Dispatches automatically based on bundle `pipeline`, `metadata`, and `functions`:
     - `llm`    : Autoregressive text generation & interactive chat (`BundleSession.generate`)
     - `asr`    : Speech recognition from audio files (streaming transducer / TDT / enc-dec)
-    - `tts`    : Speech synthesis to WAV (RF-DiT + DACVAE / ChibiTTS)
+    - `tts`    : Speech synthesis to WAV (RF-DiT + DACVAE / neural TTS)
     - `tensor` : Generic single-function tensor invocation for any Graph IR bundle
 """
 
@@ -94,7 +94,6 @@ def detect_bundle_task(graph_doc: Mapping[str, Any], bundle_dir: Optional[Union[
     # 1. TTS
     if (
         "tts" in arch
-        or "irodori" in arch
         or {"dit_velocity_step", "dac_decode"}.issubset(fns)
         or {"text_encoder", "prosody_decoder", "acoustic_stack"}.issubset(fns)
     ):
@@ -103,7 +102,7 @@ def detect_bundle_task(graph_doc: Mapping[str, Any], bundle_dir: Optional[Union[
     # 2. ASR
     if (
         pipe_type in ("streaming_transducer", "streaming_cached", "tdt_greedy", "rnnt_greedy")
-        or any(tok in arch for tok in ("asr", "haas", "whisper", "conformer", "zipformer"))
+        or any(tok in arch for tok in ("asr", "whisper", "conformer", "zipformer"))
         or {"encoder_chunk", "joiner"}.issubset(fns)
         or ("encoder" in fns and "decode_step" in fns and "mel" in str(graph_doc.get("functions", {}).get("encoder", {}).get("inputs", "")).lower())
     ):
@@ -420,17 +419,9 @@ class ASRRunner(BundleRunner):
 
         t0 = time.perf_counter()
         if pipe_type == "streaming_transducer":
-            try:
-                from kiri_recipes.chibi.export_v2 import recognize_streaming_bundle
-            except ImportError as exc:
-                raise ImportError(
-                    "Streaming transducer ASR recognition requires `kiri-recipes` "
-                    "(`uv pip install -e ../kiri-recipes` or `pip install kiri-recipes`)."
-                ) from exc
-
-            out = recognize_streaming_bundle(bs, wav)
-            text = str(out.get("text", ""))
-            tokens = out.get("tokens", [])
+            raise RuntimeError(
+                "Streaming transducer ASR bundles require an external model-specific frontend/decoder runner."
+            )
         elif pipe_type in ("streaming_cached", "tdt_greedy", "rnnt_greedy"):
             raise RuntimeError(
                 f"ASR pipeline {pipe_type!r} requires a bundle-specific mel frontend not bundled as standalone NumPy ops yet."
@@ -463,18 +454,18 @@ class ASRRunner(BundleRunner):
 
 
 # ---------------------------------------------------------------------------
-# 3. TTS Runner (Irodori-TTS-v5 & ChibiTTS via pure BundleSession + NumPy)
+# 3. TTS Runner (RF-DiT + DACVAE / neural TTS via pure BundleSession + NumPy)
 # ---------------------------------------------------------------------------
 
 
-def _irodori_timestep_emb(t: float, dim: int) -> np.ndarray:
+def _rf_dit_timestep_emb(t: float, dim: int) -> np.ndarray:
     half = dim // 2
     freqs = 1000.0 * np.exp(-math.log(10000.0) * np.arange(half, dtype=np.float32) / float(half))
     args = np.float32(t) * freqs
     return np.concatenate([np.cos(args), np.sin(args)], axis=0).reshape(1, dim).astype(np.float32)
 
 
-def _irodori_biases(seq_len: int, local_window: int = 128) -> Tuple[np.ndarray, np.ndarray]:
+def _modernbert_attn_biases(seq_len: int, local_window: int = 128) -> Tuple[np.ndarray, np.ndarray]:
     full = np.zeros((1, 1, seq_len, seq_len), dtype=np.float32)
     half_w = local_window // 2
     idx = np.arange(seq_len)
@@ -492,7 +483,7 @@ class TTSRunner(BundleRunner):
     task = "tts"
     description = "Text-to-speech synthesis to WAV"
 
-    def _run_irodori(
+    def _run_rf_dit_tts(
         self,
         bs: Any,
         bundle_dir: Path,
@@ -539,14 +530,14 @@ class TTSRunner(BundleRunner):
 
         # 1. Text encode
         t_ids = _enc_toks(text, 256)
-        fb, sb = _irodori_biases(t_ids.shape[1], local_win)
+        fb, sb = _modernbert_attn_biases(t_ids.shape[1], local_win)
         text_state = bs.call("text_encode", {"text_ids": t_ids, "full_bias": fb, "slide_bias": sb})["text_state"]
 
         # 2. Voice caption
         has_voice = bool(voice and voice.strip())
         if has_voice:
             v_ids = _enc_toks(voice, 128)
-            vfb, vsb = _irodori_biases(v_ids.shape[1], local_win)
+            vfb, vsb = _modernbert_attn_biases(v_ids.shape[1], local_win)
             voice_state = bs.call("voice_encode", {"voice_ids": v_ids, "full_bias": vfb, "slide_bias": vsb})["voice_state"]
             voice_vec = voice_state.mean(axis=1)
         else:
@@ -557,7 +548,7 @@ class TTSRunner(BundleRunner):
         has_style = bool(style and style.strip())
         if has_style:
             s_ids = _enc_toks(style, 128)
-            sfb, ssb = _irodori_biases(s_ids.shape[1], local_win)
+            sfb, ssb = _modernbert_attn_biases(s_ids.shape[1], local_win)
             style_state = bs.call("style_encode", {"style_ids": s_ids, "full_bias": sfb, "slide_bias": ssb})["style_state"]
             style_vec = style_state.mean(axis=1)
         else:
@@ -689,7 +680,7 @@ class TTSRunner(BundleRunner):
             t_cur = 1.0 - float(i) / float(n_steps)
             t_nxt = 1.0 - float(i + 1) / float(n_steps)
             dt = t_cur - t_nxt
-            t_emb = _irodori_timestep_emb(t_cur, t_dim)
+            t_emb = _rf_dit_timestep_emb(t_cur, t_dim)
             v_c = bs.call(
                 "dit_velocity_step",
                 {"x_t": x, "t_emb": t_emb, "pos_offset": pos_off, "attn_bias": bias_cond, "k_ctx": k_cond, "v_ctx": v_ctx_cond},
@@ -753,7 +744,7 @@ class TTSRunner(BundleRunner):
         fns = set(bs.function_names)
         dest = Path(out_path) if out_path else Path("kiri_out.wav")
         if {"dit_velocity_step", "dac_decode"}.issubset(fns):
-            return self._run_irodori(
+            return self._run_rf_dit_tts(
                 bs, bundle_dir, text=text, voice=voice, style=style,
                 ref_audio=ref_audio, steps=steps, cfg=cfg, seed=seed,
                 duration=duration, out_path=dest,

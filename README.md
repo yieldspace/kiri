@@ -198,7 +198,7 @@ kiri/
 └── tests/          # Unit & integration test suite
 ```
 
-Additional model-specific recipes (`chibi-asr`, `chibi-asr-v2`, `chibi-tts`, `haas`, `irodori-tts`, `whisper`) live in the companion **`kiri-recipes`** repository and auto-register with `kiri` via the `kiri.adapters` Python entry-point group (`uv pip install -e ../kiri-recipes`).
+External model adapters can be packaged separately and auto-discovered by `kiri build` and `kiri list recipes` via the `kiri.adapters` Python entry-point group, or passed directly as a standalone `.py` adapter file.
 
 ---
 

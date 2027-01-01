@@ -117,131 +117,6 @@ _KNOWN_PATCH_ATTRS = (
     "focus_branch_param_count",
 )
 
-def _is_haas_model(model: nn.Module) -> bool:
-    return model.__class__.__name__ == "HaasJaModel"
-
-
-def _build_haas_model(factory_kwargs: Dict[str, Any]) -> nn.Module:
-    try:
-        from kiri_recipes.haas import HaasJaModel
-    except ImportError as exc:
-        raise ImportError(
-            "HaasJaModel lives in `kiri-recipes` (`kiri_recipes.haas`, not bundled inside `kiri`). "
-            "Install `kiri-recipes` or pass `model_fn=lambda: HaasJaModel(...)` to `kiri.runtime.load(...)`."
-        ) from exc
-    return HaasJaModel(**factory_kwargs)
-
-
-def _detect_haas_rel_pos_pe(
-    path: str,
-    mod: nn.Module,
-    buf_name: str,
-    buf: torch.Tensor,
-) -> Optional[Dict[str, Any]]:
-    if (
-        buf_name == "pe"
-        and hasattr(mod, "_build_pe")
-        and hasattr(mod, "max_len")
-        and hasattr(mod, "d_model")
-    ):
-        return {
-            "rule": "haas.rel_pos_pe",
-            "path": path,
-            "max_len": int(mod.max_len),
-            "d_model": int(mod.d_model),
-        }
-    return None
-
-
-def _rebuild_haas_rel_pos_pe(mod: nn.Module, rule: Dict[str, Any]) -> None:
-    max_len = int(rule["max_len"])
-    d_model = int(rule["d_model"])
-    mod.max_len = max_len
-    mod.d_model = d_model
-    pe = mod._build_pe(max_len, d_model)
-    mod.register_buffer("pe", pe, persistent=False)
-
-
-def _save_haas_sidecar(model: nn.Module, out: Path, ctx: Dict[str, Any]) -> None:
-    tok_bytes: Optional[bytes] = None
-    if hasattr(model, "get_tokenizer_bytes"):
-        tok_bytes = model.get_tokenizer_bytes()
-    if tok_bytes is None:
-        explicit_tok = ctx.get("tokenizer")
-        if explicit_tok is not None and hasattr(explicit_tok, "serialized_model_proto"):
-            proto = explicit_tok.serialized_model_proto()
-            if proto:
-                tok_bytes = bytes(proto)
-
-    has_tokenizer = False
-    if tok_bytes:
-        (out / "tokenizer.model").write_bytes(bytes(tok_bytes))
-        has_tokenizer = True
-
-    pre = getattr(model, "preprocessor", None)
-    pre_meta = None
-    if pre is not None:
-        pre_meta = {
-            "n_fft": int(getattr(pre, "n_fft", 512)),
-            "win_length": int(getattr(pre, "win_length", 400)),
-            "hop_length": int(getattr(pre, "hop_length", 160)),
-            "n_mels": int(getattr(pre, "n_mels", 128)),
-            "preemph": float(getattr(pre, "preemph", 0.97)),
-        }
-
-    vocab_size = int(getattr(model, "vocab_size", 3072))
-    meta = {
-        "vocab_size": vocab_size,
-        "blank_id": int(getattr(model, "blank_id", vocab_size)),
-        "durations": [int(d) for d in getattr(model, "durations", list(range(5)))],
-        "max_symbols": int(getattr(model, "max_symbols", 10)),
-        "focus_branch_folded": bool(getattr(model, "focus_branch_folded", False)),
-        "preprocessor": pre_meta,
-        "has_tokenizer": has_tokenizer,
-    }
-    (out / "haas_meta.json").write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
-
-
-def _load_haas_sidecar(model: nn.Module, ckpt: Path, ctx: Dict[str, Any]) -> None:
-    meta_path = ckpt / "haas_meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        for attr in ("vocab_size", "blank_id", "max_symbols", "focus_branch_folded"):
-            if attr in meta:
-                setattr(model, attr, meta[attr])
-        if "durations" in meta:
-            model.durations = list(meta["durations"])
-        pre_meta = meta.get("preprocessor")
-        pre = getattr(model, "preprocessor", None)
-        if pre is not None and isinstance(pre_meta, dict):
-            for attr in ("n_fft", "win_length", "hop_length", "n_mels", "preemph"):
-                if attr in pre_meta:
-                    setattr(pre, attr, pre_meta[attr])
-
-    tok_path = ckpt / "tokenizer.model"
-    if tok_path.exists():
-        try:
-            tok_bytes = tok_path.read_bytes()
-            if hasattr(model, "set_tokenizer_bytes"):
-                model.set_tokenizer_bytes(tok_bytes)
-        except Exception as exc:
-            warnings.warn(
-                f"Failed to restore Haas tokenizer from {tok_path}: {exc}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-
-
-register_arch_backend("haas", _is_haas_model, _build_haas_model)
-register_buffer_rebuild_rule(
-    "haas.rel_pos_pe",
-    _detect_haas_rel_pos_pe,
-    _rebuild_haas_rel_pos_pe,
-)
-register_sidecar_hook("haas", _save_haas_sidecar, _load_haas_sidecar)
-
 def _load_kiri_compressed_archive(arch_path: Path) -> Dict[str, torch.Tensor]:
     from kiri.codec import load_compressed_state_dict
 
@@ -987,7 +862,7 @@ def save_carved(
             tokenizer.save_pretrained(str(stage_dir))
 
         # 6. Write kiri_structure.json
-        if resolved_backend == "haas" and factory_kwargs is None and hasattr(model, "architecture_kwargs"):
+        if factory_kwargs is None and hasattr(model, "architecture_kwargs"):
             factory_kwargs = model.architecture_kwargs()
 
         has_seed_vq = any(d.get("type") in {"SeedVQLinear", "SeedVQConv1d"} for d in modules_dict.values())
@@ -1014,7 +889,7 @@ def save_carved(
             json.dumps(structure, indent=2, ensure_ascii=False), encoding="utf-8"
         )
 
-        # 7. Backend sidecar save hook (e.g. Haas meta + tokenizer.model)
+        # 7. Backend sidecar save hook
         sidecar_entry = _SIDECAR_HOOKS.get(resolved_backend)
         if sidecar_entry is not None:
             sidecar_save_fn, _sidecar_load_fn = sidecar_entry

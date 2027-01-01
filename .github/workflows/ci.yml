@@ -35,6 +35,18 @@ jobs:
           uv run kiri skills --json > /dev/null
           uv run python -c "import kiri; st = kiri.kernel_status(); print(st); assert st['cpu'], f'CPU kernel unavailable: {st}'"
 
+      - name: Install C++23 toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++-13 ninja-build
+
+      - name: Build C++23 kiri-opt CLI
+        env:
+          CXX: g++-13
+        run: |
+          cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKIRI_OPTIMIZER_NATIVE_ARCH=OFF
+          cmake --build engine/build --target kiri-opt -j
+
       - name: Run test suite
         run: uv run pytest -v tests/
 
@@ -93,4 +105,5 @@ jobs:
         run: |
           cmake -S engine -B engine/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKIRI_OPTIMIZER_NATIVE_ARCH=OFF
           cmake --build engine/build -j
+          ctest --test-dir engine/build --output-on-failure
           ./engine/build/kiri-opt --help

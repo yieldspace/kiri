@@ -13,7 +13,6 @@ from kiri.export import (
     ExportReport,
     bench_edge,
     export_coreml,
-    export_haas_edge,
     export_onnx,
     export_split_edge,
     export_whisper_edge,
@@ -251,7 +250,6 @@ def test_export_split_edge_and_registry(tmp_path: Path, monkeypatch: pytest.Monk
     saved_exporters = dict(_EDGE_EXPORTERS)
     try:
         # Built-in split exporters are registered at module init
-        assert "haas" in _EDGE_EXPORTERS
         assert "whisper" in _EDGE_EXPORTERS
 
         def _custom_exporter(m: nn.Module, out_dir: str | Path, **kwargs):
@@ -291,20 +289,7 @@ def test_export_split_edge_and_registry(tmp_path: Path, monkeypatch: pytest.Monk
             assert calls[1][2]["dynamic_axes"] is None
             assert calls[0][2]["opset_version"] == 18
 
-            # Verify haas & whisper delegate through export_split_edge with exact stems
-            calls.clear()
-
-            class _FakeHaas(nn.Module):
-                def __init__(self) -> None:
-                    super().__init__()
-                    self.encoder = nn.Linear(4, 4)
-                    self.joint = nn.Module()
-                    self.joint.enc = nn.Linear(4, 4)
-                    self.joint.pred = nn.Linear(4, 4)
-
-            export_haas_edge(_FakeHaas(), tmp_path / "haas_stub", n_mels=8, sample_frames=16, verify=False)
-            assert [c[1].name for c in calls] == ["haas_encoder.onnx", "haas_joint.onnx"]
-
+            # Verify whisper delegates through export_split_edge with exact stems
             calls.clear()
 
             class _FakeWhisper(nn.Module):

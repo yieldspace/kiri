@@ -376,10 +376,6 @@ def test_custom_arch_backend_and_rebuild_rule_registry(tmp_path: Path):
     saved_rules = dict(_BUFFER_REBUILD_RULES)
 
     try:
-        # Built-in haas backend & rel_pos_pe rebuild rule are registered at module init
-        assert "haas" in _ARCH_BACKENDS
-        assert "haas.rel_pos_pe" in _BUFFER_REBUILD_RULES
-
         register_arch_backend(
             backend_name,
             detector=lambda m: isinstance(m, _ToyRegistryNet),

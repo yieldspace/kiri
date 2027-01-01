@@ -7,7 +7,7 @@ Supports:
     INT4 palettize, mixed-precision ``op_name_configs``)
   - Edge benchmarking across ``pytorch_cpu``, ``pytorch_mps``, ``pytorch_cuda``,
     ``onnxruntime``, and ``coreml``
-  - Split-graph helpers ``export_haas_edge`` and ``export_whisper_edge``
+  - Split-graph helpers ``export_split_edge`` and ``export_whisper_edge``
 """
 
 from __future__ import annotations
@@ -914,85 +914,6 @@ def export_split_edge(
     return reports
 
 
-class _HaasEncoderExportWrapper(nn.Module):
-    def __init__(self, encoder: nn.Module) -> None:
-        super().__init__()
-        self.encoder = encoder
-
-    def forward(self, mel: torch.Tensor, lengths: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        return self.encoder(mel, lengths)
-
-
-class _HaasJointExportWrapper(nn.Module):
-    def __init__(self, joint: nn.Module) -> None:
-        super().__init__()
-        self.joint = joint
-
-    def forward(self, enc_h: torch.Tensor, pred_g: torch.Tensor) -> torch.Tensor:
-        return self.joint(enc_h, pred_g)
-
-
-def export_haas_edge(
-    model: nn.Module,
-    out_dir: str | Path,
-    *,
-    n_mels: int = 128,
-    sample_frames: int = 200,
-    opset_version: int = 17,
-    quantize: Optional[str] = None,
-    format: str = "onnx",
-    verify: bool = True,
-) -> Dict[str, ExportReport]:
-    """Export HaasJaModel as split edge graphs (encoder + joint)."""
-    enc_wrap = _HaasEncoderExportWrapper(model.encoder).eval()
-    mel = torch.randn(1, n_mels, sample_frames, dtype=torch.float32)
-    lengths = torch.tensor([sample_frames], dtype=torch.long)
-
-    enc_dim = model.joint.enc.in_features
-    pred_dim = model.joint.pred.in_features
-    joint_wrap = _HaasJointExportWrapper(model.joint).eval()
-    enc_h = torch.randn(1, 16, enc_dim, dtype=torch.float32)
-    pred_g = torch.randn(1, 1, pred_dim, dtype=torch.float32)
-
-    subgraphs = [
-        {
-            "name": "encoder",
-            "filename_stem": "haas_encoder",
-            "module": enc_wrap,
-            "example_inputs": (mel, lengths),
-            "input_names": ["mel", "lengths"],
-            "output_names": ["enc_out", "enc_len"],
-            "dynamic_axes": {
-                "mel": {0: "batch", 2: "time"},
-                "lengths": {0: "batch"},
-                "enc_out": {0: "batch", 1: "out_time"},
-            },
-        },
-        {
-            "name": "joint",
-            "filename_stem": "haas_joint",
-            "module": joint_wrap,
-            "example_inputs": (enc_h, pred_g),
-            "input_names": ["enc_h", "pred_g"],
-            "output_names": ["logits"],
-            "dynamic_axes": {
-                "enc_h": {0: "batch", 1: "out_time"},
-                "pred_g": {0: "batch"},
-                "logits": {0: "batch", 1: "out_time"},
-            },
-        },
-    ]
-    return export_split_edge(
-        model,
-        subgraphs,
-        out_dir,
-        backend=format,
-        opset_version=opset_version,
-        quantize=quantize,
-        verify=verify,
-    )
-
-
 class _WhisperEncoderExportWrapper(nn.Module):
     def __init__(self, encoder: nn.Module) -> None:
         super().__init__()
@@ -1079,5 +1000,4 @@ def export_whisper_edge(
     )
 
 
-register_edge_exporter("haas", export_haas_edge)
 register_edge_exporter("whisper", export_whisper_edge)

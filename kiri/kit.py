@@ -1932,7 +1932,7 @@ def get_adapter(ref: Union[str, Path, ModelAdapter]) -> ModelAdapter:
         return _ADAPTER_REGISTRY[key]
     raise KeyError(
         f"Unknown adapter {ref!r}. Available: {sorted(_ADAPTER_REGISTRY)} "
-        "(install `kiri-recipes` for additional model recipes, or pass a path to a standalone `.py` adapter file)."
+        "(register plugins via the `kiri.adapters` entry-point group, or pass a path to a standalone `.py` adapter file)."
     )
 
 

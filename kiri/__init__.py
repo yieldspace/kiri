@@ -88,7 +88,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "physical_size_bytes": ("kiri.sites", "physical_size_bytes"),
     "LRQLinear": ("kiri.lrq", "LRQLinear"),
     "LRQConv1d": ("kiri.lrq", "LRQConv1d"),
-    # Quant & Seed-VQ (kept for active PyTorch QAT / Irodori workflows)
+    # Quant & Seed-VQ
     "QuantSpec": ("kiri.quant", "QuantSpec"),
     "QuantConfig": ("kiri.quant", "QuantConfig"),
     "OBQResult": ("kiri.quant", "OBQResult"),
