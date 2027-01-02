@@ -167,6 +167,7 @@ public:
         reg("pow", pure_ew);
         reg("scale", pure_ew);
         reg("residual_add", pure_ew);
+        reg("fused_elementwise", pure_ew);
         reg("where", pure_ew);
 
         // Softmax & reductions

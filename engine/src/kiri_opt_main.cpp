@@ -38,6 +38,9 @@ void print_help() {
         << "Compression & Precision:\n"
         << "  --precision <mode>                auto | fp16 | 8bit | 4bit | 3bit | 2.5bit | 2bit | 1.5bit | 1bit | trellis-1bit..3bit\n"
         << "  --embedding-precision <mode>      Same choices for embedding & tied output head\n"
+        << "  --hot-vocab-ratio <ratio>         Fraction of frequent vocab rows kept at higher precision (e.g. 0.1)\n"
+        << "  --hot-embedding-precision <mode>  Precision for hot vocab rows: fp16 | 8bit | 4bit (default: fp16)\n"
+        << "  --cold-embedding-precision <mode> Precision for cold vocab rows: 4bit | 3bit..1bit (default: 2bit)\n"
         << "  --size-budget <val>               Target size for --precision auto (e.g. 0.25, 350MB, 1.2GB)\n"
         << "  --latency-budget <val>            Target latency for --precision auto (e.g. 5ms, 500us)\n"
         << "  --auto-fp16                       Auto FP16 activations/weights (keeps norms/softmax/I/O FP32)\n"
@@ -68,6 +71,11 @@ void print_help() {
         << "  --bypass-scope <scope>            Residual bypass scope: all | attn | mlp (default: all)\n"
         << "  --share-kv-stride <K>             Cross-Layer KV sharing stride across attention layers (e.g. 2)\n"
         << "  --lm-head-rank <R>                Low-rank SVD bottleneck rank for large-vocab lm_head\n"
+        << "  --low-rank-weight-budget <ratio>  Fraction of dense linear weight bytes to keep via global RD SVD (e.g. 0.75)\n"
+        << "  --share-linear-basis              Share a common input-projection basis across same-width linear layers\n"
+        << "  --shared-basis-rank-ratio <ratio> Fraction of input width kept in shared linear basis (default: 0.5)\n"
+        << "  --dedup-scaled-weights            Deduplicate scalar-multiple weights (W2 = alpha * W1) into shared weight + scale\n"
+        << "  --specialize-decode               Emit a dedicated T=1 decode-specialized function with minimized arena\n"
         << "  --generate-draft                  Emit zero-extra-byte self-speculative draft function in bundle\n"
         << "  --draft-keep-ratio <ratio>        Fraction of residual sub-blocks kept in draft (default: 0.5)\n"
         << "  --draft-bypass-scope <scope>      Draft bypass scope: all | attn | mlp (default: all)\n"
@@ -147,6 +155,14 @@ int main(int argc, char** argv) {
     std::string width_budget;
     std::string quant_mode;
     std::string quant_embed_mode;
+    std::string hot_vocab_ratio;
+    std::string hot_embed_precision;
+    std::string cold_embed_precision;
+    std::string low_rank_weight_budget;
+    bool share_linear_basis = false;
+    std::string shared_basis_rank_ratio;
+    bool dedup_scaled_weights = false;
+    bool specialize_decode = false;
     std::string lrq_rank;
     std::string quant_rules;
     std::string protect_globs;
@@ -235,6 +251,22 @@ int main(int argc, char** argv) {
             quant_mode = argv[++i];
         } else if (arg == "--embedding-precision" && i + 1 < argc) {
             quant_embed_mode = argv[++i];
+        } else if (arg == "--hot-vocab-ratio" && i + 1 < argc) {
+            hot_vocab_ratio = argv[++i];
+        } else if (arg == "--hot-embedding-precision" && i + 1 < argc) {
+            hot_embed_precision = argv[++i];
+        } else if (arg == "--cold-embedding-precision" && i + 1 < argc) {
+            cold_embed_precision = argv[++i];
+        } else if (arg == "--low-rank-weight-budget" && i + 1 < argc) {
+            low_rank_weight_budget = argv[++i];
+        } else if (arg == "--share-linear-basis") {
+            share_linear_basis = true;
+        } else if (arg == "--shared-basis-rank-ratio" && i + 1 < argc) {
+            shared_basis_rank_ratio = argv[++i];
+        } else if (arg == "--dedup-scaled-weights") {
+            dedup_scaled_weights = true;
+        } else if (arg == "--specialize-decode") {
+            specialize_decode = true;
         } else if (arg == "--auto-fp16") {
             mixed_precision = true;
         } else if (arg == "--conv1x1-to-linear") {
@@ -416,6 +448,16 @@ int main(int argc, char** argv) {
         if (!protect_globs.empty()) wopts += ";protect=" + protect_globs;
         prefix_dsl += "graph-width-carve<" + wopts + ">,";
     }
+    if (!low_rank_weight_budget.empty()) {
+        std::string lropts = "budget=" + low_rank_weight_budget;
+        if (!protect_globs.empty()) lropts += ";protect=" + protect_globs;
+        prefix_dsl += "graph-low-rank<" + lropts + ">,";
+    }
+    if (share_linear_basis || !shared_basis_rank_ratio.empty()) {
+        std::string sbopts = "rank_ratio=" + (shared_basis_rank_ratio.empty() ? std::string("0.5") : shared_basis_rank_ratio);
+        if (!protect_globs.empty()) sbopts += ";protect=" + protect_globs;
+        prefix_dsl += "graph-shared-basis<" + sbopts + ">,";
+    }
     if (has_quant_stage || fuse_siblings) {
         prefix_dsl += "dce,identity-elim,cse,algebraic-simplify,";
     }
@@ -425,7 +467,16 @@ int main(int argc, char** argv) {
         if (!quant_rules.empty()) fopts += ";rules=" + quant_rules;
         prefix_dsl += "horizontal-linear-fuse<" + fopts + ">,";
     }
-    if (!quant_embed_mode.empty() || !embed_rules.empty()) {
+    if (!hot_vocab_ratio.empty() || !hot_embed_precision.empty() || !cold_embed_precision.empty()) {
+        std::string zopts = "hot_ratio=" + (hot_vocab_ratio.empty() ? std::string("0.1") : hot_vocab_ratio);
+        zopts += ";hot_mode=" + (hot_embed_precision.empty() ? std::string("fp16") : hot_embed_precision);
+        zopts += ";cold_mode=" + (cold_embed_precision.empty() ? std::string("2bit") : cold_embed_precision);
+        if (!group_size.empty()) zopts += ";group_size=" + group_size;
+        if (!quant_effort.empty()) zopts += ";effort=" + quant_effort;
+        if (no_fwht) zopts += ";use_fwht=0";
+        if (!protect_globs.empty()) zopts += ";protect=" + protect_globs;
+        prefix_dsl += "graph-zipf-embed<" + zopts + ">,";
+    } else if (!quant_embed_mode.empty() || !embed_rules.empty()) {
         std::string eopts = "mode=" + (quant_embed_mode.empty() ? "2bit" : quant_embed_mode);
         if (!group_size.empty()) eopts += ";group_size=" + group_size;
         if (!min_quant_params.empty()) eopts += ";min_elements=" + min_quant_params;
@@ -477,6 +528,12 @@ int main(int argc, char** argv) {
         prefix_dsl += "graph-mixed-precision<" + mopts + ">,";
     }
     if (!prefix_dsl.empty()) pipeline_dsl = prefix_dsl + pipeline_dsl;
+    if (dedup_scaled_weights) {
+        pipeline_dsl += ",weight-dedup<dedup_scaled=1>,arena-plan";
+    }
+    if (specialize_decode) {
+        pipeline_dsl += ",specialize-fn";
+    }
     if (generate_draft || !draft_keep_ratio.empty() || !draft_lm_head_vocab.empty() ||
         !draft_early_exit.empty() || !draft_keep_layers.empty()) {
         std::string dopts;

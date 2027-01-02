@@ -41,6 +41,9 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 |---|---|---|
 | `--precision MODE` | `auto\|fp16\|8bit\|4bit\|3bit\|2.5bit\|2bit\|1.5bit\|1bit\|trellis-1bit..trellis-3bit` | Default weight precision for linear layers (`1bit`–`3bit` emit `e8_linear` in C++23 `graph-quantize`; `trellis-1bit`..`trellis-3bit` emit native C++23 Col-Trellis `trellis_linear`). |
 | `--embedding-precision MODE` | Same as `--precision` | Quantizes embeddings and tied output heads as a **single shared buffer** (avoids doubling storage). |
+| `--hot-vocab-ratio RATIO` | Float (e.g. `0.1`) | Enables frequency-split embedding (`graph-zipf-embed`): keeps the top `RATIO` most-frequent vocabulary rows (using PGO `token_freq` when available, else BPE low-ID order) at `--hot-embedding-precision` and compresses cold rows at `--cold-embedding-precision` (`zipf_embedding` pair auto-fused via `zipf_scatter` at runtime). |
+| `--hot-embedding-precision MODE` | `fp16\|8bit\|4bit` (default: `fp16`) | Precision for hot vocabulary rows in frequency-split embedding. |
+| `--cold-embedding-precision MODE` | `4bit\|3bit..1bit` (default: `2bit`) | Precision for cold vocabulary rows in frequency-split embedding. |
 | `--layer-rules PATTERN` | `'pat1:mode[:rank=R]\|pat2:mode'` | Per-layer glob overrides (e.g. `'attn.*:4bit\|mlp.*:2.5bit\|blocks.0.*:3bit:rank=16'`). Later matching rules override earlier ones, so list general patterns first and specific exceptions last. |
 | `--embedding-rules PATTERN` | `'pat1:mode\|pat2:mode'` | Per-embedding glob overrides. |
 | `--protect PATTERNS` | Comma-separated globs | Exempts matching layers from quantization and structural pruning. |
@@ -93,6 +96,11 @@ Run `kiri list passes` to inspect every registered pass in your installation.
 | `--bypass-scope SCOPE` | `graph-block-bypass` | Selects residual sub-block scope: `all` (default), `attn` (Attention only), or `mlp` (MLP only). |
 | `--share-kv-stride K` | `graph-kv-share` | Cross-Layer KV Sharing (CLA/YOCO Graph IR wiring): every `K`-th attention layer shares its K/V tensors into the next `K-1` layers, eliminating follower `k_proj`/`v_proj` compute and KV cache writes with zero new opcodes. |
 | `--lm-head-rank R` | `graph-lm-head-opt` | Splits large-vocab `lm_head` linears into a two-stage rank-`R` bottleneck via C++23 Gram-weighted SVD (uses PGO Gram when available, else unweighted SVD). |
+| `--low-rank-weight-budget RATIO` | `graph-low-rank` | Target fraction of dense linear weight bytes to keep (e.g. `0.75`) via C++23 global rate-distortion Gram-SVD allocation across layers. |
+| `--share-linear-basis` | `graph-shared-basis` | Extracts a common right projection basis `V [R, K]` across same-input-width dense linear layers and lowers them to `shared_basis_linear` (`mode="row"`). |
+| `--shared-basis-rank-ratio RATIO` | `graph-shared-basis` | Fraction of input width kept in the shared linear basis (default: `0.5`; implies `--share-linear-basis`). |
+| `--dedup-scaled-weights` | `weight-dedup<dedup_scaled=1>` | Losslessly deduplicates weights that differ only by a scalar factor (`W2 = alpha * W1`) into one shared matrix plus a `scale` op (also automatic under `--goal size` / `-Os` / `-Oz`). |
+| `--specialize-decode` | `specialize-fn` | Generates a dedicated `T=1` decode-specialized function alongside the general function, folding trivial sequence-axis transposes/reductions/slices and shrinking the decode static arena. |
 | `--generate-draft` | `graph-gen-draft` | Self-speculative multi-function generator: emits batched `verify_step` (`+0 B`, `[1, S, V]` logits) and `draft_decode_step` sharing the exact same `model.safetensors`, configurable via `--draft-keep-ratio`, `--draft-early-exit`, `--draft-keep-layers`, `--draft-lm-head-vocab` (Shortlist `lm_head` for 10–18× faster draft head), `--draft-bypass-scope`, `--draft-kv-stride`, and `--verify-max-tokens`. Executed losslessly via `Session.generate_speculative(...)` (hybrid Prompt/N-gram lookup + neural draft + `kv_truncate` rollback). |
 | `--no-constant-folding` | Disables `graph-const-fold` | By default, supplying `--calibration-data` enables folding dead/near-constant channels into downstream biases. Pass `--no-constant-folding` if debugging or if calibration coverage is narrow. |
 | `--passes DSL` | Custom pipeline | Overrides `-O` with an explicit comma-separated pass pipeline (names from `kiri list passes`). |
@@ -101,6 +109,7 @@ Run `kiri list passes` to inspect every registered pass in your installation.
 
 ### Key Structural Interactions
 
+- **Built-in `-O3` / `-Os` / `-Oz` compiler passes (automatic, zero flags required)**: `-O3` automatically runs **Equality Saturation (`egraph-opt`)** (bidirectional transpose sinking/hoisting, compile-time constant folding, boundary `cast` absorption, linear algebra, epilogue fusion), **Demanded-Elements pruning (`demanded-elements`)** (zero-bias removal & backward `slice` row pruning for dense and quantized linears), **Generic Elementwise Chain Fusion (`fuse-elementwise`)** (RPN bytecode fusion on CPU/WASM/Metal/CUDA, automatically skipped on WebGPU while preserving `FusedSwiglu` and `FusedResidualRmsNorm`), **Cache-Locality Scheduling (`schedule-locality`)**, and **In-Place Last-Use Arena Aliasing** in `plan_static_arena`.
 - **Order matters when combining structural cuts and quantization**: fold constants, prune width/conv/blocks, and fuse siblings *before* quantizing so OBQ compensates the final active topology rather than discarded channels.
 - **Keep `--protect` consistent**: any layer you exempt from quantization with `--protect` is also protected from structural pruning.
 - **Calibrate on realistic distributions**: narrow calibration sets cause `graph-const-fold` or `graph-block-bypass` to mistake rarely activated channels/blocks for dead ones.

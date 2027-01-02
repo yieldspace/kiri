@@ -590,16 +590,19 @@ std::expected<std::string, std::string> PassRegistry::expand_preset(std::string_
     if (lv == "O3" || lv == "3") {
         return "fixpoint<max_iters=8>(dce,identity-elim,cse,algebraic-simplify),"
                "conv-bn-fold,linear-scale-fold,fuse-norm-linear,"
+               "egraph-opt<epilogue_fuse=0>,"
                "guarded(linear-fusion),guarded(horizontal-linear-fuse),"
-               "shared-fwht,fuse-linear-act,"
+               "shared-fwht,egraph-opt,fuse-linear-act,"
+               "demanded-elements,fuse-elementwise,"
                "fixpoint<max_iters=4>(dce,identity-elim,cse),"
-               "schedule-min-arena,weight-dedup,target-legalize,arena-plan";
+               "schedule-min-arena,schedule-locality,weight-dedup,target-legalize,arena-plan";
     }
     if (lv == "Os" || lv == "Oz") {
         return "fixpoint<max_iters=6>(dce,identity-elim,cse,algebraic-simplify),"
-               "conv-bn-fold,linear-scale-fold,fuse-norm-linear,linear-fusion,"
-               "shared-fwht,fuse-linear-act,dce,schedule-min-arena,weight-dedup,"
-               "target-legalize,arena-plan";
+               "conv-bn-fold,linear-scale-fold,fuse-norm-linear,"
+               "egraph-opt<epilogue_fuse=0>,linear-fusion,"
+               "shared-fwht,egraph-opt,fuse-linear-act,demanded-elements,fuse-elementwise,dce,"
+               "schedule-min-arena,weight-dedup,target-legalize,arena-plan";
     }
     return std::unexpected("unknown preset: '" + std::string(level) + "'");
 }

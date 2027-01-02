@@ -49,6 +49,17 @@ def test_help_surfaces_clean_names_and_zero_legacy_jargon() -> None:
         if argv in (["build", "--help"], ["opt", "--help"]):
             assert "--precision" in txt and "2bit" in txt and "--json" in txt
             assert "--fold-loops" in txt and "--scale-format" in txt and "--no-error-compensation" in txt
+            for new_flag in (
+                "--hot-vocab-ratio",
+                "--hot-embedding-precision",
+                "--cold-embedding-precision",
+                "--low-rank-weight-budget",
+                "--share-linear-basis",
+                "--shared-basis-rank-ratio",
+                "--dedup-scaled-weights",
+                "--specialize-decode",
+            ):
+                assert new_flag in txt
             for legacy in ("--no-obq", "--no-fwht", "--scale-quant", "--fuse-siblings", "--prune-width", "--min-quant-params"):
                 assert legacy not in txt
 
@@ -82,6 +93,36 @@ def test_list_subcommands_rich_and_json() -> None:
         cli_main(["list", "passes", "--domain", "graph", "--json"])
     passes = json.loads(b.getvalue())
     assert passes and all(p["domain"] == "graph" for p in passes)
+    pass_names = {p["name"] for p in passes}
+    for pname in (
+        "egraph-opt",
+        "specialize-fn",
+        "demanded-elements",
+        "fuse-elementwise",
+        "schedule-locality",
+        "graph-zipf-embed",
+        "graph-shared-basis",
+        "graph-low-rank",
+    ):
+        assert pname in pass_names
+
+    from kiri.kit import build_opt_pipeline
+
+    dsl = build_opt_pipeline(
+        hot_vocab_ratio=0.1,
+        hot_embedding_precision="fp16",
+        cold_embedding_precision="2bit",
+        low_rank_weight_budget=0.75,
+        share_linear_basis=True,
+        shared_basis_rank_ratio=0.5,
+        dedup_scaled_weights=True,
+        specialize_decode=True,
+    )
+    assert "graph-low-rank<budget=0.75>" in dsl
+    assert "graph-shared-basis<rank_ratio=0.5>" in dsl
+    assert "graph-zipf-embed<hot_ratio=0.1;hot_mode=fp16;cold_mode=2bit" in dsl
+    assert "weight-dedup<dedup_scaled=1>" in dsl
+    assert dsl.endswith(",specialize-fn")
 
     # targets
     b = io.StringIO()

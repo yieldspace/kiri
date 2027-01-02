@@ -81,6 +81,7 @@ message(STATUS "kiri-optimizer: Using kiri-runtime headers from ${KIRI_RUNTIME_D
 
 set(KIRI_OPTIMIZER_SOURCES
     src/kiri_ir.cpp
+    src/kiri_egraph.cpp
     src/kiri_pgo.cpp
     src/kiri_target.cpp
     src/kiri_pass_manager.cpp
@@ -89,6 +90,9 @@ set(KIRI_OPTIMIZER_SOURCES
     src/kiri_intra_fold.cpp
     src/kiri_orchestrator.cpp
     src/passes/kiri_builtin_passes.cpp
+    src/passes/kiri_egraph_pass.cpp
+    src/passes/kiri_specialize_pass.cpp
+    src/passes/kiri_weight_passes.cpp
     src/passes/kiri_quant_passes.cpp
     src/passes/kiri_vertical_passes.cpp
     src/kiri_optimizer_c_api.cpp

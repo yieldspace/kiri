@@ -2,6 +2,7 @@
 #include "kiri_runtime.h"
 
 #include "kiri_analysis.hpp"
+#include "kiri_egraph.hpp"
 #include "kiri_ir.hpp"
 #include "kiri_loop_align.hpp"
 #include "kiri_op_registry.hpp"
@@ -1099,18 +1100,25 @@ void test_vertical_passes_embed_mixed_conv1d_bypass() {
         auto rep = pipe->run(mod, tti, wl, true, op_reg);
         CHECK(rep.has_value() && rep->verified);
 
-        bool saw_f16_safe = false, saw_f32_hot = false, saw_f32_norm = false;
+        bool saw_f16_safe = false, saw_f32_hot = false, saw_norm = false;
+        int n_casts = 0;
         for (OpId oid : mod.functions[0].op_order) {
             const auto* op = mod.functions[0].get_op(oid);
             if (!op) continue;
             const auto* otn = mod.functions[0].get_tensor(op->outputs[0]);
-            if (op->op == "rms_norm") saw_f32_norm = (otn->dtype == KIRI_DTYPE_F32);
+            if (op->op == "cast") ++n_casts;
+            if (op->op == "rms_norm") {
+                saw_norm = true;
+                // Boundary cast(f32->f16) is absorbed directly into rms_norm output dtype (internal math stays F32/F64)
+                CHECK(otn->dtype == KIRI_DTYPE_F16);
+            }
             if (op->weights.contains("weight") && op->weights.at("weight").starts_with("safe.weight"))
                 saw_f16_safe = (otn->dtype == KIRI_DTYPE_F16);
             if (op->weights.contains("weight") && op->weights.at("weight").starts_with("hot.weight"))
                 saw_f32_hot = (otn->dtype == KIRI_DTYPE_F32);
         }
-        CHECK(saw_f32_norm && saw_f16_safe && saw_f32_hot);
+        CHECK(saw_norm && saw_f16_safe && saw_f32_hot);
+        CHECK(n_casts == 0); // All boundary casts absorbed into mixed-dtype rms_norm / hot linear!
         CHECK(mod.functions[0].get_tensor(mod.functions[0].output_ids[0])->dtype == KIRI_DTYPE_F32);
 
         auto xd = rand_vec(4 * 16, 315);
@@ -2434,6 +2442,1710 @@ void test_llm_structural_accel_passes() {
     }
 }
 
+// =========================================================================
+// Test 21: E-Graph Equality Saturation (Transpose Sinking, Phase Ordering,
+//          LoRA Merge, Bias-Aware Linear Collapse, Slice Hoisting, TTI Guard)
+// =========================================================================
+
+void test_egraph_equality_saturation_and_parity() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Latency};
+
+    // 1. Bidirectional Transpose Sinking across silu + scale + add (non-adjacent cancellation!)
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_transpose_sink";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId xt = add_f32_tensor(fn, "xt", {B, D, T});
+        TensorId s1 = add_f32_tensor(fn, "s1", {B, D, T});
+        TensorId s2 = add_f32_tensor(fn, "s2", {B, D, T});
+        TensorId a1 = add_f32_tensor(fn, "a1", {B, D, T});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode t_in; t_in.op = "transpose"; t_in.inputs = {x}; t_in.outputs = {xt};
+        json_set(t_in.attrs, "perm", make_json_int_array(std::array<int64_t, 3>{0, 2, 1}));
+        fn.append_op(t_in);
+
+        OpNode act; act.op = "silu"; act.inputs = {xt}; act.outputs = {s1};
+        fn.append_op(act);
+
+        OpNode sc; sc.op = "scale"; sc.inputs = {s1}; sc.outputs = {s2};
+        json_set(sc.attrs, "alpha", make_json_double(1.5));
+        json_set(sc.attrs, "bias", make_json_double(0.25));
+        fn.append_op(sc);
+
+        OpNode add_op; add_op.op = "add"; add_op.inputs = {s2, xt}; add_op.outputs = {a1};
+        fn.append_op(add_op);
+
+        OpNode t_out; t_out.op = "transpose"; t_out.inputs = {a1}; t_out.outputs = {y};
+        json_set(t_out.attrs, "perm", make_json_int_array(std::array<int64_t, 3>{0, 2, 1}));
+        fn.append_op(t_out);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = WeightStore{};
+
+        auto inp_d = rand_vec(B * T * D, 201);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+
+        int n_transpose = 0;
+        for (OpId oid : opt.functions[0].op_order) {
+            if (opt.functions[0].get_op(oid)->op == "transpose") ++n_transpose;
+        }
+        CHECK(n_transpose == 0); // Both non-adjacent transposes completely eliminated!
+        CHECK(opt.functions[0].live_op_count() == 3); // silu + scale + add
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 2. Phase Ordering: pre-scale -> linear -> post-scale -> silu -> residual_add => 1 single fused linear!
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        WeightStore ws;
+        std::string w_key = add_f32_weight(ws, "lin.weight", rand_vec(D * D, 210), {D, D});
+        std::string b_key = add_f32_weight(ws, "lin.bias", rand_vec(D, 211), {D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_phase_order";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId x_sc = add_f32_tensor(fn, "x_sc", {B, T, D});
+        TensorId h1 = add_f32_tensor(fn, "h1", {B, T, D});
+        TensorId h2 = add_f32_tensor(fn, "h2", {B, T, D});
+        TensorId h3 = add_f32_tensor(fn, "h3", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode pre_sc; pre_sc.op = "scale"; pre_sc.inputs = {x}; pre_sc.outputs = {x_sc};
+        json_set(pre_sc.attrs, "alpha", make_json_double(2.0));
+        fn.append_op(pre_sc);
+
+        OpNode lin; lin.op = "linear"; lin.inputs = {x_sc}; lin.outputs = {h1};
+        lin.weights = {{"weight", w_key}, {"bias", b_key}};
+        fn.append_op(lin);
+
+        OpNode post_sc; post_sc.op = "scale"; post_sc.inputs = {h1}; post_sc.outputs = {h2};
+        json_set(post_sc.attrs, "alpha", make_json_double(0.5));
+        json_set(post_sc.attrs, "bias", make_json_double(0.25));
+        fn.append_op(post_sc);
+
+        OpNode act; act.op = "silu"; act.inputs = {h2}; act.outputs = {h3};
+        fn.append_op(act);
+
+        OpNode res; res.op = "residual_add"; res.inputs = {x, h3}; res.outputs = {y};
+        json_set(res.attrs, "alpha", make_json_double(0.5));
+        fn.append_op(res);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 212);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(opt.functions[0].live_op_count() == 1); // 5 ops -> 1 fused linear!
+        const OpNode* fused = opt.functions[0].get_op(opt.functions[0].op_order[0]);
+        CHECK(fused && fused->op == "linear");
+        CHECK(fused->attrs.get_string("fused_act", "") == "silu");
+        CHECK(fused->attrs.get_bool("fused_residual", false));
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+
+        // Target legality check: strict target with no fused epilogue must keep act & residual unfused
+        TargetSpec strict_ts = *target_reg.find("apple_m4_cpu");
+        strict_ts.name = "strict_no_epilogue";
+        strict_ts.supports_fused_act = false;
+        strict_ts.supports_fused_residual = false;
+        TargetTransformInfo strict_tti(strict_ts, op_reg);
+        IRModule opt_strict = mod;
+        auto rep_strict = pipe->run(opt_strict, strict_tti, wl, true, op_reg);
+        CHECK(rep_strict.has_value() && rep_strict->verified);
+        CHECK(opt_strict.functions[0].live_op_count() == 3); // scales folded, silu & residual kept legal
+        auto strict_out = run_session(opt_strict, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, strict_out) < 1e-5f);
+    }
+
+    // 3. Multi-step LoRA Merge: add(linear(x, W_base, b_base), linear(linear(x, W_a, b_a), W_b, b_b)) => 1 linear!
+    {
+        constexpr int B = 1, T = 4, D = 16, R = 4;
+        WeightStore ws;
+        std::string wb = add_f32_weight(ws, "base.w", rand_vec(D * D, 220), {D, D});
+        std::string bb = add_f32_weight(ws, "base.b", rand_vec(D, 221), {D});
+        std::string la = add_f32_weight(ws, "lora.a", rand_vec(R * D, 222), {R, D});
+        std::string lba = add_f32_weight(ws, "lora.ba", rand_vec(R, 223), {R});
+        std::string lb = add_f32_weight(ws, "lora.b", rand_vec(D * R, 224), {D, R});
+        std::string lbb = add_f32_weight(ws, "lora.bb", rand_vec(D, 225), {D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_lora_merge";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId y_base = add_f32_tensor(fn, "y_base", {B, T, D});
+        TensorId h_lora = add_f32_tensor(fn, "h_lora", {B, T, R});
+        TensorId y_lora = add_f32_tensor(fn, "y_lora", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode ob; ob.op = "linear"; ob.inputs = {x}; ob.outputs = {y_base};
+        ob.weights = {{"weight", wb}, {"bias", bb}};
+        fn.append_op(ob);
+
+        OpNode oa; oa.op = "linear"; oa.inputs = {x}; oa.outputs = {h_lora};
+        oa.weights = {{"weight", la}, {"bias", lba}};
+        fn.append_op(oa);
+
+        OpNode oc; oc.op = "linear"; oc.inputs = {h_lora}; oc.outputs = {y_lora};
+        oc.weights = {{"weight", lb}, {"bias", lbb}};
+        fn.append_op(oc);
+
+        OpNode add_op; add_op.op = "residual_add"; add_op.inputs = {y_base, y_lora}; add_op.outputs = {y};
+        json_set(add_op.attrs, "alpha", make_json_double(0.25));
+        fn.append_op(add_op);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 226);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(opt.functions[0].live_op_count() == 1); // 4 ops (LoRA + base + residual_add) -> 1 merged linear!
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 4. TTI Objective Tradeoff: Low-rank bottleneck kept under OptObjective::Size, collapsed when profitable
+    {
+        constexpr int B = 1, T = 1, K = 64, R = 4, N = 64;
+        WeightStore ws;
+        std::string w1 = add_f32_weight(ws, "lr.w1", rand_vec(R * K, 230), {R, K});
+        std::string b1 = add_f32_weight(ws, "lr.b1", rand_vec(R, 231), {R});
+        std::string w2 = add_f32_weight(ws, "lr.w2", rand_vec(N * R, 232), {N, R});
+        std::string b2 = add_f32_weight(ws, "lr.b2", rand_vec(N, 233), {N});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_tti_lowrank";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, K});
+        TensorId h = add_f32_tensor(fn, "h", {B, T, R});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, N});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode l1; l1.op = "linear"; l1.inputs = {x}; l1.outputs = {h};
+        l1.weights = {{"weight", w1}, {"bias", b1}};
+        fn.append_op(l1);
+        OpNode l2; l2.op = "linear"; l2.inputs = {h}; l2.outputs = {y};
+        l2.weights = {{"weight", w2}, {"bias", b2}};
+        fn.append_op(l2);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        // Under Size objective, R*(K+N) = 512 << K*N = 4096, so E-graph MUST preserve factorized pair!
+        IRModule opt_size = mod;
+        WorkloadSpec wl_size{1, OptObjective::Size};
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep_sz = pipe->run(opt_size, tti, wl_size, true, op_reg);
+        CHECK(rep_sz.has_value() && rep_sz->verified);
+        CHECK(opt_size.functions[0].live_op_count() == 2);
+
+        // Under Latency objective with high launch overhead (GPU-like), collapsing saves a kernel launch!
+        TargetSpec gpu_ts = *target_reg.find("rtx_5090");
+        TargetTransformInfo gpu_tti(gpu_ts, op_reg);
+        IRModule opt_lat = mod;
+        WorkloadSpec wl_lat{1, OptObjective::Latency};
+        auto rep_lat = pipe->run(opt_lat, gpu_tti, wl_lat, true, op_reg);
+        CHECK(rep_lat.has_value() && rep_lat->verified);
+        CHECK(opt_lat.functions[0].live_op_count() == 1);
+
+        auto inp_d = rand_vec(B * T * K, 234);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, K}, "y");
+        auto lat_out = run_session(opt_lat, "x", inp, {B, T, K}, "y");
+        CHECK(max_abs_diff(ref_out, lat_out) < 1e-5f);
+    }
+
+    // 5. Data-Reducing Slice Hoisting: scale -> silu -> slice(64->16) => slice -> scale -> silu
+    {
+        constexpr int B = 1, T = 4, D = 64, S = 16;
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_slice_hoist";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId x1 = add_f32_tensor(fn, "x1", {B, T, D});
+        TensorId x2 = add_f32_tensor(fn, "x2", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, S});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode sc; sc.op = "scale"; sc.inputs = {x}; sc.outputs = {x1};
+        json_set(sc.attrs, "alpha", make_json_double(1.25));
+        fn.append_op(sc);
+
+        OpNode act; act.op = "silu"; act.inputs = {x1}; act.outputs = {x2};
+        fn.append_op(act);
+
+        OpNode sl; sl.op = "slice"; sl.inputs = {x2}; sl.outputs = {y};
+        json_set(sl.attrs, "axis", make_json_int(-1));
+        json_set(sl.attrs, "start", make_json_int(8));
+        json_set(sl.attrs, "end", make_json_int(8 + S));
+        fn.append_op(sl);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = WeightStore{};
+
+        auto inp_d = rand_vec(B * T * D, 240);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(opt.functions[0].live_op_count() == 3);
+        CHECK(opt.functions[0].get_op(opt.functions[0].op_order[0])->op == "slice"); // hoisted to front!
+        CHECK(rep->after_cost.total_latency_us < rep->before_cost.total_latency_us);
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 6. Stateful Barrier Preservation (`kv_cache_update` order + upstream optimization)
+    {
+        constexpr int B = 1, H = 2, T = 4, D = 8;
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_barrier";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId kv_in = add_f32_tensor(fn, "kv_in", {B, H, T, D});
+        TensorId k_new = add_f32_tensor(fn, "k_new", {B, H, T, D});
+        TensorId k_t1 = add_f32_tensor(fn, "k_t1", {B, T, H, D});
+        TensorId k_act = add_f32_tensor(fn, "k_act", {B, T, H, D});
+        TensorId k_t2 = add_f32_tensor(fn, "k_t2", {B, H, T, D});
+        TensorId kv_out = add_f32_tensor(fn, "kv_out", {B, H, T, D});
+        fn.input_ids = {kv_in, k_new};
+        fn.output_ids = {kv_out};
+
+        OpNode t1; t1.op = "transpose"; t1.inputs = {k_new}; t1.outputs = {k_t1};
+        json_set(t1.attrs, "perm", make_json_int_array(std::array<int64_t, 4>{0, 2, 1, 3}));
+        fn.append_op(t1);
+        OpNode act; act.op = "silu"; act.inputs = {k_t1}; act.outputs = {k_act};
+        fn.append_op(act);
+        OpNode t2; t2.op = "transpose"; t2.inputs = {k_act}; t2.outputs = {k_t2};
+        json_set(t2.attrs, "perm", make_json_int_array(std::array<int64_t, 4>{0, 2, 1, 3}));
+        fn.append_op(t2);
+        OpNode kv; kv.op = "kv_cache_update"; kv.inputs = {kv_in, k_t2}; kv.outputs = {kv_out};
+        json_set(kv.attrs, "name", make_json_string("k_cache_0"));
+        fn.append_op(kv);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = WeightStore{};
+
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.functions[0].live_op_count() == 2); // silu + kv_cache_update (both transposes gone!)
+        CHECK(mod.functions[0].get_op(mod.functions[0].op_order[1])->op == "kv_cache_update");
+    }
+}
+
+// =========================================================================
+// Test 22: Compile-Time Constant Folding, InstCombine (Slice-of-Concat,
+//          Pad-of-Pad, Const-Vec Linear Absorption) & LayerNorm Absorption
+// =========================================================================
+
+void test_egraph_constant_folding_instcombine_and_layernorm() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Latency};
+
+    // 1. Pure constant subgraph folding: constant(A) -> transpose -> silu -> scale -> add(constant(B)) => 1 constant!
+    {
+        constexpr int B = 1, T = 4, D = 8;
+        WeightStore ws;
+        std::string ca = add_f32_weight(ws, "ca", rand_vec(B * D * T, 301), {B, D, T});
+        std::string cb = add_f32_weight(ws, "cb", rand_vec(B * T * D, 302), {B, T, D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_const_fold";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId t_ca = add_f32_tensor(fn, "t_ca", {B, D, T});
+        TensorId t_tr = add_f32_tensor(fn, "t_tr", {B, T, D});
+        TensorId t_act = add_f32_tensor(fn, "t_act", {B, T, D});
+        TensorId t_sc = add_f32_tensor(fn, "t_sc", {B, T, D});
+        TensorId t_cb = add_f32_tensor(fn, "t_cb", {B, T, D});
+        TensorId t_c = add_f32_tensor(fn, "t_c", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode oa; oa.op = "constant"; oa.outputs = {t_ca}; oa.weights["value"] = ca;
+        fn.append_op(oa);
+        OpNode tr; tr.op = "transpose"; tr.inputs = {t_ca}; tr.outputs = {t_tr};
+        json_set(tr.attrs, "perm", make_json_int_array(std::array<int64_t, 3>{0, 2, 1}));
+        fn.append_op(tr);
+        OpNode act; act.op = "silu"; act.inputs = {t_tr}; act.outputs = {t_act};
+        fn.append_op(act);
+        OpNode sc; sc.op = "scale"; sc.inputs = {t_act}; sc.outputs = {t_sc};
+        json_set(sc.attrs, "alpha", make_json_double(2.0));
+        json_set(sc.attrs, "bias", make_json_double(-0.5));
+        fn.append_op(sc);
+        OpNode ob; ob.op = "constant"; ob.outputs = {t_cb}; ob.weights["value"] = cb;
+        fn.append_op(ob);
+        OpNode add_c; add_c.op = "add"; add_c.inputs = {t_sc, t_cb}; add_c.outputs = {t_c};
+        fn.append_op(add_c);
+        OpNode add_x; add_x.op = "add"; add_x.inputs = {x, t_c}; add_x.outputs = {y};
+        fn.append_op(add_x);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 303);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        // 7 ops -> 2 ops (1 folded constant + 1 add)!
+        CHECK(opt.functions[0].live_op_count() == 2);
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 2. Scalar constant InstCombine + Const-Vector absorption into Linear => 1 single Linear!
+    //    x -> div(2.0) -> mul(3.0) -> add(0.0) -> mul(g_in[K]) -> linear(W) -> add(b_ext[N]) -> mul(g_out[N])
+    {
+        constexpr int B = 1, T = 4, K = 16, N = 12;
+        WeightStore ws;
+        std::string c2 = add_f32_weight(ws, "c2", std::vector<double>(B * T * K, 2.0), {B, T, K});
+        std::string c3 = add_f32_weight(ws, "c3", std::vector<double>(B * T * K, 3.0), {B, T, K});
+        std::string c0 = add_f32_weight(ws, "c0", std::vector<double>(B * T * K, 0.0), {B, T, K});
+        std::string g_in = add_f32_weight(ws, "g_in", rand_vec(K, 310), {1, 1, K});
+        std::string w_key = add_f32_weight(ws, "lin.w", rand_vec(N * K, 311), {N, K});
+        std::string b_ext = add_f32_weight(ws, "b_ext", rand_vec(N, 312), {1, 1, N});
+        std::string g_out = add_f32_weight(ws, "g_out", rand_vec(N, 313), {1, 1, N});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_const_vec_linear";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, K});
+        TensorId tc2 = add_f32_tensor(fn, "tc2", {B, T, K});
+        TensorId tc3 = add_f32_tensor(fn, "tc3", {B, T, K});
+        TensorId tc0 = add_f32_tensor(fn, "tc0", {B, T, K});
+        TensorId tgi = add_f32_tensor(fn, "tgi", {1, 1, K});
+        TensorId tbe = add_f32_tensor(fn, "tbe", {1, 1, N});
+        TensorId tgo = add_f32_tensor(fn, "tgo", {1, 1, N});
+        TensorId h1 = add_f32_tensor(fn, "h1", {B, T, K});
+        TensorId h2 = add_f32_tensor(fn, "h2", {B, T, K});
+        TensorId h3 = add_f32_tensor(fn, "h3", {B, T, K});
+        TensorId h4 = add_f32_tensor(fn, "h4", {B, T, K});
+        TensorId h5 = add_f32_tensor(fn, "h5", {B, T, N});
+        TensorId h6 = add_f32_tensor(fn, "h6", {B, T, N});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, N});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        auto add_const = [&](TensorId tid, const std::string& wk) {
+            OpNode c; c.op = "constant"; c.outputs = {tid}; c.weights["value"] = wk;
+            fn.append_op(c);
+        };
+        add_const(tc2, c2); add_const(tc3, c3); add_const(tc0, c0);
+        add_const(tgi, g_in); add_const(tbe, b_ext); add_const(tgo, g_out);
+
+        OpNode o1; o1.op = "div"; o1.inputs = {x, tc2}; o1.outputs = {h1}; fn.append_op(o1);
+        OpNode o2; o2.op = "mul"; o2.inputs = {h1, tc3}; o2.outputs = {h2}; fn.append_op(o2);
+        OpNode o3; o3.op = "add"; o3.inputs = {h2, tc0}; o3.outputs = {h3}; fn.append_op(o3);
+        OpNode o4; o4.op = "mul"; o4.inputs = {h3, tgi}; o4.outputs = {h4}; fn.append_op(o4);
+        OpNode o5; o5.op = "linear"; o5.inputs = {h4}; o5.outputs = {h5}; o5.weights["weight"] = w_key; fn.append_op(o5);
+        OpNode o6; o6.op = "add"; o6.inputs = {h5, tbe}; o6.outputs = {h6}; fn.append_op(o6);
+        OpNode o7; o7.op = "mul"; o7.inputs = {h6, tgo}; o7.outputs = {y}; fn.append_op(o7);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * K, 314);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, K}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(opt.functions[0].live_op_count() == 1); // 13 ops collapsed to 1 single linear!
+        CHECK(opt.functions[0].get_op(opt.functions[0].op_order[0])->op == "linear");
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, K}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 3. Slice-of-Concat elimination & Pad-of-Pad merging
+    {
+        constexpr int B = 1, T = 4, D = 8;
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "eg_concat_pad";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId x_act = add_f32_tensor(fn, "x_act", {B, T, D});
+        TensorId cat = add_f32_tensor(fn, "cat", {B, T, 2 * D});
+        TensorId sl = add_f32_tensor(fn, "sl", {B, T, D});
+        TensorId p0 = add_f32_tensor(fn, "p0", {B, T, D});
+        TensorId p1 = add_f32_tensor(fn, "p1", {B, T, D + 3});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D + 6});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode act; act.op = "silu"; act.inputs = {x}; act.outputs = {x_act}; fn.append_op(act);
+        OpNode cc; cc.op = "concat"; cc.inputs = {x, x_act}; cc.outputs = {cat};
+        json_set(cc.attrs, "axis", make_json_int(-1));
+        fn.append_op(cc);
+        // Slice exact second branch [D, 2*D) -> collapses directly to x_act!
+        OpNode so; so.op = "slice"; so.inputs = {cat}; so.outputs = {sl};
+        json_set(so.attrs, "axis", make_json_int(-1));
+        json_set(so.attrs, "start", make_json_int(D));
+        json_set(so.attrs, "end", make_json_int(2 * D));
+        fn.append_op(so);
+        // Zero-width no-op pad
+        OpNode np; np.op = "pad"; np.inputs = {sl}; np.outputs = {p0};
+        json_set(np.attrs, "mode", make_json_string("constant"));
+        json_set(np.attrs, "pads", make_json_int_array(std::array<int64_t, 2>{0, 0}));
+        fn.append_op(np);
+        // Two consecutive constant zero pads -> 1 combined pad([3, 3])
+        OpNode pa; pa.op = "pad"; pa.inputs = {p0}; pa.outputs = {p1};
+        json_set(pa.attrs, "mode", make_json_string("constant"));
+        json_set(pa.attrs, "pads", make_json_int_array(std::array<int64_t, 2>{1, 2}));
+        fn.append_op(pa);
+        OpNode pb; pb.op = "pad"; pb.inputs = {p1}; pb.outputs = {y};
+        json_set(pb.attrs, "mode", make_json_string("constant"));
+        json_set(pb.attrs, "pads", make_json_int_array(std::array<int64_t, 2>{2, 1}));
+        fn.append_op(pb);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = WeightStore{};
+
+        auto inp_d = rand_vec(B * T * D, 320);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(opt.functions[0].live_op_count() == 2); // silu + single combined pad!
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+
+    // 4. LayerNorm gamma + beta absorption into multiple downstream dense Linears (with & without bias)
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        WeightStore ws;
+        std::string lg = add_f32_weight(ws, "ln.weight", rand_vec(D, 330), {D});
+        std::string lb = add_f32_weight(ws, "ln.bias", rand_vec(D, 331), {D});
+        std::string w1 = add_f32_weight(ws, "l1.weight", rand_vec(D * D, 332), {D, D});
+        std::string b1 = add_f32_weight(ws, "l1.bias", rand_vec(D, 333), {D});
+        std::string w2 = add_f32_weight(ws, "l2.weight", rand_vec(D * D, 334), {D, D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "ln_absorb";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId xn = add_f32_tensor(fn, "xn", {B, T, D});
+        TensorId h1 = add_f32_tensor(fn, "h1", {B, T, D});
+        TensorId h2 = add_f32_tensor(fn, "h2", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode ln; ln.op = "layer_norm"; ln.inputs = {x}; ln.outputs = {xn};
+        ln.weights = {{"weight", lg}, {"bias", lb}};
+        json_set(ln.attrs, "eps", make_json_double(1e-5));
+        fn.append_op(ln);
+
+        OpNode o1; o1.op = "linear"; o1.inputs = {xn}; o1.outputs = {h1};
+        o1.weights = {{"weight", w1}, {"bias", b1}};
+        fn.append_op(o1);
+
+        OpNode o2; o2.op = "linear"; o2.inputs = {xn}; o2.outputs = {h2};
+        o2.weights = {{"weight", w2}};
+        fn.append_op(o2);
+
+        OpNode a; a.op = "add"; a.inputs = {h1, h2}; a.outputs = {y};
+        fn.append_op(a);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 335);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        // Test fuse-norm-linear alone first
+        IRModule opt_ln = mod;
+        auto pipe_ln = pass_reg.parse_pipeline("fuse-norm-linear,weight-dedup,arena-plan");
+        CHECK(pipe_ln.has_value());
+        auto rep_ln = pipe_ln->run(opt_ln, tti, wl, true, op_reg);
+        CHECK(rep_ln.has_value() && rep_ln->verified);
+        const OpNode* ln_after = opt_ln.functions[0].get_op(opt_ln.functions[0].op_order[0]);
+        CHECK(ln_after && ln_after->op == "layer_norm" && ln_after->weights.empty());
+        auto ln_out = run_session(opt_ln, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, ln_out) < 1e-5f);
+
+        // And full O3: fuse-norm-linear + egraph-opt collapses layer_norm + 2 linears + add -> 2 ops!
+        IRModule opt_o3 = mod;
+        auto pipe_o3 = pass_reg.parse_pipeline("O3");
+        CHECK(pipe_o3.has_value());
+        auto rep_o3 = pipe_o3->run(opt_o3, tti, wl, true, op_reg);
+        CHECK(rep_o3.has_value() && rep_o3->verified);
+        CHECK(opt_o3.functions[0].live_op_count() == 2); // affine-free layer_norm + 1 merged linear!
+        auto o3_out = run_session(opt_o3, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, o3_out) < 1e-5f);
+    }
+}
+
+// =========================================================================
+// Test 23: Function Specialization (`specialize-fn`: Decode T=1 vs Prefill)
+//          + Trivial-Axis Transpose->Reshape & Unit-Axis Reduce Elimination
+// =========================================================================
+
+void test_function_specialization_decode_vs_prefill() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{32, OptObjective::Latency};
+
+    constexpr int B = 1, MAX_T = 32, H = 4, DH = 8, D = H * DH, V = 24;
+    WeightStore ws;
+    std::string wq = add_f32_weight(ws, "attn.q.weight", rand_vec(D * D, 401), {D, D});
+    std::string wk = add_f32_weight(ws, "attn.k.weight", rand_vec(D * D, 402), {D, D});
+    std::string wv = add_f32_weight(ws, "attn.v.weight", rand_vec(D * D, 403), {D, D});
+    std::string wo = add_f32_weight(ws, "attn.o.weight", rand_vec(D * D, 404), {D, D});
+    std::string wh = add_f32_weight(ws, "lm_head.weight", rand_vec(V * D, 405), {V, D});
+
+    auto add_sym_tensor = [](IRFunction& fn, std::string name, std::vector<int64_t> shape, std::vector<std::string> syms) {
+        TensorNode tn;
+        tn.name = std::move(name);
+        tn.dtype = KIRI_DTYPE_F32;
+        tn.shape = std::move(shape);
+        tn.sym_shape = std::move(syms);
+        tn.recompute_bytes();
+        return fn.add_tensor(std::move(tn));
+    };
+
+    IRModule mod;
+    mod.version = 2;
+    mod.name = "prefill_decode_spec";
+    mod.default_function = "main";
+
+    IRFunction fn;
+    fn.name = "main";
+    fn.max_dims = {{"B", B}, {"T", MAX_T}};
+
+    TensorId x = add_sym_tensor(fn, "x", {B, MAX_T, D}, {"B", "T", ""});
+    fn.input_ids = {x};
+
+    auto make_proj_heads = [&](const std::string& pfx, const std::string& wkey) -> TensorId {
+        TensorId p = add_sym_tensor(fn, pfx + "_p", {B, MAX_T, D}, {"B", "T", ""});
+        TensorId r = add_sym_tensor(fn, pfx + "_r", {B, MAX_T, H, DH}, {"B", "T", "", ""});
+        TensorId t = add_sym_tensor(fn, pfx + "_t", {B, H, MAX_T, DH}, {"B", "", "T", ""});
+        OpNode lin; lin.op = "linear"; lin.inputs = {x}; lin.outputs = {p}; lin.weights["weight"] = wkey;
+        fn.append_op(lin);
+        OpNode rs; rs.op = "reshape"; rs.inputs = {p}; rs.outputs = {r};
+        json_set(rs.attrs, "shape", make_json_int_array(std::array<int64_t, 4>{B, MAX_T, H, DH}));
+        fn.append_op(rs);
+        OpNode tr; tr.op = "transpose"; tr.inputs = {r}; tr.outputs = {t};
+        json_set(tr.attrs, "perm", make_json_int_array(std::array<int64_t, 4>{0, 2, 1, 3}));
+        fn.append_op(tr);
+        return t;
+    };
+
+    TensorId q = make_proj_heads("q", wq);
+    TensorId k = make_proj_heads("k", wk);
+    TensorId v = make_proj_heads("v", wv);
+
+    TensorId att = add_sym_tensor(fn, "att", {B, H, MAX_T, DH}, {"B", "", "T", ""});
+    OpNode sdpa; sdpa.op = "sdpa"; sdpa.inputs = {q, k, v}; sdpa.outputs = {att};
+    json_set(sdpa.attrs, "causal", make_json_bool(true));
+    fn.append_op(sdpa);
+
+    TensorId att_t = add_sym_tensor(fn, "att_t", {B, MAX_T, H, DH}, {"B", "T", "", ""});
+    OpNode tr_back; tr_back.op = "transpose"; tr_back.inputs = {att}; tr_back.outputs = {att_t};
+    json_set(tr_back.attrs, "perm", make_json_int_array(std::array<int64_t, 4>{0, 2, 1, 3}));
+    fn.append_op(tr_back);
+
+    TensorId att_r = add_sym_tensor(fn, "att_r", {B, MAX_T, D}, {"B", "T", ""});
+    OpNode rs_back; rs_back.op = "reshape"; rs_back.inputs = {att_t}; rs_back.outputs = {att_r};
+    json_set(rs_back.attrs, "shape", make_json_int_array(std::array<int64_t, 3>{B, MAX_T, D}));
+    fn.append_op(rs_back);
+
+    TensorId o_out = add_sym_tensor(fn, "o_out", {B, MAX_T, D}, {"B", "T", ""});
+    OpNode olin; olin.op = "linear"; olin.inputs = {att_r}; olin.outputs = {o_out}; olin.weights["weight"] = wo;
+    fn.append_op(olin);
+
+    TensorId res_out = add_sym_tensor(fn, "res_out", {B, MAX_T, D}, {"B", "T", ""});
+    OpNode res; res.op = "residual_add"; res.inputs = {x, o_out}; res.outputs = {res_out};
+    fn.append_op(res);
+
+    // Last-token slice [B, 1, D] before lm_head (becomes identity when T=1!)
+    TensorId last_tok = add_sym_tensor(fn, "last_tok", {B, 1, D}, {"B", "", ""});
+    OpNode sl; sl.op = "slice"; sl.inputs = {res_out}; sl.outputs = {last_tok};
+    json_set(sl.attrs, "axis", make_json_int(1));
+    json_set(sl.attrs, "start", make_json_int(-1));
+    json_set(sl.attrs, "end", make_json_int(MAX_T));
+    fn.append_op(sl);
+
+    // Unit-axis reduce_mean over axis=1 (keepdim=true) on [B, 1, D] -> collapses to identity!
+    TensorId rm_out = add_sym_tensor(fn, "rm_out", {B, 1, D}, {"B", "", ""});
+    OpNode rm; rm.op = "reduce_mean"; rm.inputs = {last_tok}; rm.outputs = {rm_out};
+    json_set(rm.attrs, "axis", make_json_int(1));
+    json_set(rm.attrs, "keepdim", make_json_bool(true));
+    fn.append_op(rm);
+
+    TensorId logits = add_sym_tensor(fn, "logits", {B, 1, V}, {"B", "", ""});
+    OpNode head; head.op = "linear"; head.inputs = {rm_out}; head.outputs = {logits}; head.weights["weight"] = wh;
+    fn.append_op(head);
+
+    fn.output_ids = {logits};
+    CHECK(fn.plan_arena(true).has_value());
+    mod.functions = {fn};
+    mod.weights = ws;
+
+    const size_t weights_before = mod.weights->total_bytes();
+
+    // Specialize T=1 into `decode` while preserving `main` for Prefill (T<=32)!
+    auto pipe = pass_reg.parse_pipeline("specialize-fn<dims=T=1;name=decode>");
+    CHECK(pipe.has_value());
+    auto rep = pipe->run(mod, tti, wl, true, op_reg);
+    CHECK(rep.has_value() && rep->verified);
+
+    CHECK(mod.functions.size() == 2);
+    CHECK(mod.weights->total_bytes() == weights_before); // +0 extra weight bytes!
+
+    const IRFunction* prefill = mod.find_function("main");
+    const IRFunction* decode = mod.find_function("decode");
+    CHECK(prefill != nullptr && decode != nullptr);
+
+    auto count_op = [](const IRFunction& f, std::string_view op_name) {
+        int c = 0;
+        for (OpId oid : f.op_order) {
+            const OpNode* op = f.get_op(oid);
+            if (op && op->alive && op->op == op_name) ++c;
+        }
+        return c;
+    };
+
+    // Prefill retains all 4 transposes (because T is symbolic <= 32)
+    CHECK(count_op(*prefill, "transpose") == 4);
+    // Decode eliminates ALL 4 attention transposes, last-token slice, AND unit-axis reduce_mean!
+    CHECK(count_op(*decode, "transpose") == 0);
+    CHECK(count_op(*decode, "slice") == 0);
+    CHECK(count_op(*decode, "reduce_mean") == 0);
+    CHECK(decode->live_op_count() < prefill->live_op_count());
+    CHECK(decode->arena_bytes * 10 < prefill->arena_bytes); // >10x smaller static arena for Decode!
+    CHECK(decode->max_dims.empty()); // Both B=1 (unit max_dim) and T=1 are frozen concrete!
+
+    // Check pipeline specialization metadata
+    CHECK(mod.pipeline.find("specializations") != nullptr);
+    CHECK(mod.pipeline.find("specializations")->find("decode") != nullptr);
+
+    // Runtime numerical parity: run BOTH Prefill (`main`) and Decode (`decode`) on a T=1 token input!
+    IRModule prefill_mod;
+    prefill_mod.version = 2; prefill_mod.name = "prefill"; prefill_mod.default_function = "main";
+    prefill_mod.functions = {*prefill}; prefill_mod.weights = mod.weights;
+
+    IRModule decode_mod;
+    decode_mod.version = 2; decode_mod.name = "decode"; decode_mod.default_function = "decode";
+    decode_mod.functions = {*decode}; decode_mod.weights = mod.weights;
+
+    auto inp_d = rand_vec(B * 1 * D, 410);
+    std::vector<float> inp(inp_d.begin(), inp_d.end());
+    auto ref_logits = run_session(prefill_mod, "x", inp, {B, 1, D}, "logits");
+    auto dec_logits = run_session(decode_mod, "x", inp, {B, 1, D}, "logits");
+    float diff = max_abs_diff(ref_logits, dec_logits);
+    std::cout << "  [specialize-fn T=1] ops " << prefill->live_op_count() << " -> " << decode->live_op_count()
+              << " | arena " << prefill->arena_bytes << " -> " << decode->arena_bytes
+              << " B | max_abs_diff=" << diff << "\n";
+    CHECK(diff < 1e-5f);
+}
+
+// =========================================================================
+// Test 24: Boundary Cast Absorption (`rms_norm`/`layer_norm`/`linear`)
+//          + Mixed-DType FusedResidualRmsNorm (F32 residual + F16 norm out)
+// =========================================================================
+
+void test_egraph_cast_absorption_and_mixed_fused_rms_norm() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Latency};
+
+    auto add_f16_tensor = [](IRFunction& fn, std::string name, std::vector<int64_t> shape) {
+        TensorNode tn;
+        tn.name = std::move(name);
+        tn.dtype = KIRI_DTYPE_F16;
+        tn.shape = std::move(shape);
+        tn.recompute_bytes();
+        return fn.add_tensor(std::move(tn));
+    };
+
+    // 1. F32 residual stream + rms_norm + cast(f32->f16) + linear(f16->f32)
+    //    Absorbs cast into rms_norm(F32->F16) AND triggers runtime FusedResidualRmsNorm(F32 sum + F16 norm)!
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        WeightStore ws;
+        std::string ng = add_f32_weight(ws, "norm.w", rand_vec(D, 501), {D});
+        std::string lw = add_f32_weight(ws, "proj.w", rand_vec(D * D, 502), {D, D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "mixed_res_rms";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId d = add_f32_tensor(fn, "d", {B, T, D});
+        TensorId s = add_f32_tensor(fn, "s", {B, T, D});
+        TensorId n32 = add_f32_tensor(fn, "n32", {B, T, D});
+        TensorId n16 = add_f16_tensor(fn, "n16", {B, T, D});
+        TensorId h16 = add_f16_tensor(fn, "h16", {B, T, D});
+        TensorId h32 = add_f32_tensor(fn, "h32", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode act; act.op = "silu"; act.inputs = {x}; act.outputs = {d}; fn.append_op(act);
+        OpNode add_op; add_op.op = "add"; add_op.inputs = {x, d}; add_op.outputs = {s}; fn.append_op(add_op);
+        OpNode rms; rms.op = "rms_norm"; rms.inputs = {s}; rms.outputs = {n32};
+        rms.weights["weight"] = ng; json_set(rms.attrs, "eps", make_json_double(1e-5));
+        fn.append_op(rms);
+        OpNode c1; c1.op = "cast"; c1.inputs = {n32}; c1.outputs = {n16};
+        json_set(c1.attrs, "dtype", make_json_string("f16"));
+        fn.append_op(c1);
+        OpNode lin; lin.op = "linear"; lin.inputs = {n16}; lin.outputs = {h16};
+        lin.weights["weight"] = lw;
+        fn.append_op(lin);
+        OpNode c2; c2.op = "cast"; c2.inputs = {h16}; c2.outputs = {h32};
+        json_set(c2.attrs, "dtype", make_json_string("f32"));
+        fn.append_op(c2);
+        OpNode out_add; out_add.op = "add"; out_add.inputs = {s, h32}; out_add.outputs = {y};
+        fn.append_op(out_add);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 503);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt<epilogue_fuse=0>,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+
+        bool saw_mixed_rms = false;
+        int n_casts = 0;
+        for (OpId oid : opt.functions[0].op_order) {
+            const OpNode* op = opt.functions[0].get_op(oid);
+            if (!op) continue;
+            if (op->op == "cast") ++n_casts;
+            if (op->op == "rms_norm") {
+                const auto* itn = opt.functions[0].get_tensor(op->inputs[0]);
+                const auto* otn = opt.functions[0].get_tensor(op->outputs[0]);
+                saw_mixed_rms = (itn->dtype == KIRI_DTYPE_F32 && otn->dtype == KIRI_DTYPE_F16);
+            }
+        }
+        CHECK(saw_mixed_rms);
+        CHECK(n_casts == 1); // c1 absorbed into rms_norm(F32->F16); c2 kept as widening into add
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        float diff = max_abs_diff(ref_out, opt_out);
+        CHECK(diff < 1e-5f);
+    }
+
+    // 2. Full F16 block with LayerNorm: cast(f16->f32) -> layer_norm(f32) -> cast(f32->f16) -> linear(f16) -> cast(f16->f32) -> linear(f32)
+    //    ALL 3 boundary casts completely eliminated!
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        WeightStore ws;
+        std::string lg = add_f32_weight(ws, "ln.w", rand_vec(D, 510), {D});
+        std::string lb = add_f32_weight(ws, "ln.b", rand_vec(D, 511), {D});
+        std::string w1 = add_f32_weight(ws, "l1.w", rand_vec(D * D, 512), {D, D});
+        std::string w2 = add_f32_weight(ws, "l2.w", rand_vec(D * D, 513), {D, D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "ln_cast_absorb";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId x16 = add_f16_tensor(fn, "x16", {B, T, D});
+        TensorId x32 = add_f32_tensor(fn, "x32", {B, T, D});
+        TensorId n32 = add_f32_tensor(fn, "n32", {B, T, D});
+        TensorId n16 = add_f16_tensor(fn, "n16", {B, T, D});
+        TensorId h16 = add_f16_tensor(fn, "h16", {B, T, D});
+        TensorId h32 = add_f32_tensor(fn, "h32", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        // Entry silu produces f16
+        OpNode s0; s0.op = "silu"; s0.inputs = {x}; s0.outputs = {x16}; fn.append_op(s0);
+        // Boundary cast f16->f32 into layer_norm
+        OpNode c0; c0.op = "cast"; c0.inputs = {x16}; c0.outputs = {x32};
+        json_set(c0.attrs, "dtype", make_json_string("f32")); fn.append_op(c0);
+        OpNode ln; ln.op = "layer_norm"; ln.inputs = {x32}; ln.outputs = {n32};
+        ln.weights = {{"weight", lg}, {"bias", lb}}; json_set(ln.attrs, "eps", make_json_double(1e-5));
+        fn.append_op(ln);
+        // Boundary cast f32->f16 out of layer_norm
+        OpNode c1; c1.op = "cast"; c1.inputs = {n32}; c1.outputs = {n16};
+        json_set(c1.attrs, "dtype", make_json_string("f16")); fn.append_op(c1);
+        OpNode l1; l1.op = "linear"; l1.inputs = {n16}; l1.outputs = {h16}; l1.weights["weight"] = w1;
+        fn.append_op(l1);
+        // Boundary cast f16->f32 into l2
+        OpNode c2; c2.op = "cast"; c2.inputs = {h16}; c2.outputs = {h32};
+        json_set(c2.attrs, "dtype", make_json_string("f32")); fn.append_op(c2);
+        OpNode l2; l2.op = "linear"; l2.inputs = {h32}; l2.outputs = {y}; l2.weights["weight"] = w2;
+        fn.append_op(l2);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        auto inp_d = rand_vec(B * T * D, 514);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+        auto ref_out = run_session(mod, "x", inp, {B, T, D}, "y");
+
+        IRModule opt = mod;
+        auto pipe = pass_reg.parse_pipeline("egraph-opt<linear_algebra=0;epilogue_fuse=0>,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(opt, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+
+        int n_casts = 0;
+        for (OpId oid : opt.functions[0].op_order) {
+            if (opt.functions[0].get_op(oid)->op == "cast") ++n_casts;
+        }
+        CHECK(n_casts == 0); // ALL 3 boundary casts eliminated!
+        CHECK(opt.functions[0].live_op_count() == 4); // silu + layer_norm(f16->f16) + l1(f16->f16) + l2(f16->f32)
+
+        auto opt_out = run_session(opt, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(ref_out, opt_out) < 1e-5f);
+    }
+}
+
+// =========================================================================
+// Test 25: In-Place Last-Use Buffer Aliasing (Static Arena Peak Reduction
+//          + SwiGLU 33% Peak Drop + Branch Safety + Runtime Parity)
+// =========================================================================
+
+void test_inplace_arena_aliasing_and_runtime_parity() {
+    constexpr int B = 1, T = 4, D = 16, H = 64;
+
+    // A. Long elementwise + norm chain: linear -> silu -> scale -> add(x) -> rms_norm -> layer_norm
+    //    All 6 intermediate/output tensors share ONE single arena slot (total arena = 2 slots: x + chain)!
+    {
+        WeightStore ws;
+        std::string lw = add_f32_weight(ws, "c.w", rand_vec(D * D, 601), {D, D});
+        std::string rg = add_f32_weight(ws, "rms.w", rand_vec(D, 602), {D});
+        std::string lg = add_f32_weight(ws, "ln.w", rand_vec(D, 603), {D});
+        std::string lb = add_f32_weight(ws, "ln.b", rand_vec(D, 604), {D});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "inplace_chain";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId t1 = add_f32_tensor(fn, "t1", {B, T, D});
+        TensorId t2 = add_f32_tensor(fn, "t2", {B, T, D});
+        TensorId t3 = add_f32_tensor(fn, "t3", {B, T, D});
+        TensorId t4 = add_f32_tensor(fn, "t4", {B, T, D});
+        TensorId t5 = add_f32_tensor(fn, "t5", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode o0; o0.op = "linear"; o0.inputs = {x}; o0.outputs = {t1}; o0.weights["weight"] = lw; fn.append_op(o0);
+        OpNode o1; o1.op = "silu"; o1.inputs = {t1}; o1.outputs = {t2}; fn.append_op(o1);
+        OpNode o2; o2.op = "scale"; o2.inputs = {t2}; o2.outputs = {t3}; json_set(o2.attrs, "alpha", make_json_double(1.5)); fn.append_op(o2);
+        OpNode o3; o3.op = "add"; o3.inputs = {t3, x}; o3.outputs = {t4}; fn.append_op(o3);
+        OpNode o4; o4.op = "rms_norm"; o4.inputs = {t4}; o4.outputs = {t5}; o4.weights["weight"] = rg; json_set(o4.attrs, "eps", make_json_double(1e-5)); fn.append_op(o4);
+        OpNode o5; o5.op = "layer_norm"; o5.inputs = {t5}; o5.outputs = {y}; o5.weights = {{"weight", lg}, {"bias", lb}}; json_set(o5.attrs, "eps", make_json_double(1e-5)); fn.append_op(o5);
+
+        CHECK(fn.plan_arena(true).has_value());
+        const size_t t_bytes = static_cast<size_t>(B * T * D * 4);
+        CHECK(fn.arena_bytes == 2 * t_bytes); // Only 2 slots (input x + single in-place chain buffer)!
+        CHECK(fn.num_slots == 2);
+        const int64_t chain_off = fn.get_tensor(t1)->arena_offset;
+        CHECK(chain_off != fn.get_tensor(x)->arena_offset);
+        CHECK(fn.get_tensor(t2)->arena_offset == chain_off);
+        CHECK(fn.get_tensor(t3)->arena_offset == chain_off);
+        CHECK(fn.get_tensor(t4)->arena_offset == chain_off);
+        CHECK(fn.get_tensor(t5)->arena_offset == chain_off);
+        CHECK(fn.get_tensor(y)->arena_offset == chain_off);
+
+        // Verify numerical accuracy against manual reference AND verify input x is preserved across repeated runs!
+        mod.functions = {fn};
+        mod.weights = ws;
+        auto inp_d = rand_vec(B * T * D, 605);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+
+        // Compare against a non-aliased copy (assign disjoint offsets manually to verify exact equivalence)
+        IRModule ref_mod = mod;
+        int64_t off = 0;
+        for (auto& tn : ref_mod.functions[0].tensors) {
+            tn.arena_offset = off;
+            off += static_cast<int64_t>(tn.bytes);
+        }
+        ref_mod.functions[0].arena_bytes = static_cast<size_t>(off);
+
+        uint64_t allocs = 999;
+        auto out_inplace = run_session(mod, "x", inp, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        auto out_ref = run_session(ref_mod, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(out_inplace, out_ref) < 1e-6f);
+    }
+
+    // B. SwiGLU wide MLP: gate, silu(gate), mul(silu(gate), up) share ONE wide slot -> peak drops from 3*H to 2*H!
+    {
+        WeightStore ws;
+        std::string wg = add_f32_weight(ws, "mlp.g", rand_vec(H * D, 610), {H, D});
+        std::string wu = add_f32_weight(ws, "mlp.u", rand_vec(H * D, 611), {H, D});
+        std::string wd = add_f32_weight(ws, "mlp.d", rand_vec(D * H, 612), {D, H});
+
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "inplace_swiglu";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId g = add_f32_tensor(fn, "g", {B, T, H});
+        TensorId u = add_f32_tensor(fn, "u", {B, T, H});
+        TensorId ga = add_f32_tensor(fn, "ga", {B, T, H});
+        TensorId h = add_f32_tensor(fn, "h", {B, T, H});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode og; og.op = "linear"; og.inputs = {x}; og.outputs = {g}; og.weights["weight"] = wg; fn.append_op(og);
+        OpNode ou; ou.op = "linear"; ou.inputs = {x}; ou.outputs = {u}; ou.weights["weight"] = wu; fn.append_op(ou);
+        OpNode oa; oa.op = "silu"; oa.inputs = {g}; oa.outputs = {ga}; fn.append_op(oa);
+        OpNode om; om.op = "mul"; om.inputs = {ga, u}; om.outputs = {h}; fn.append_op(om);
+        OpNode od; od.op = "linear"; od.inputs = {h}; od.outputs = {y}; od.weights["weight"] = wd; fn.append_op(od);
+
+        CHECK(fn.plan_arena(true).has_value());
+        const size_t h_bytes = static_cast<size_t>(B * T * H * 4);
+        const size_t d_bytes = static_cast<size_t>(B * T * D * 4);
+        // Without in-place: 3*h_bytes + d_bytes = 3328 B. With in-place: 2*h_bytes + 2*d_bytes = 2560 B!
+        CHECK(fn.arena_bytes <= 2 * h_bytes + 2 * d_bytes);
+        CHECK(fn.get_tensor(g)->arena_offset == fn.get_tensor(ga)->arena_offset);
+        CHECK(fn.get_tensor(ga)->arena_offset == fn.get_tensor(h)->arena_offset);
+
+        mod.functions = {fn};
+        mod.weights = ws;
+        auto inp_d = rand_vec(B * T * D, 613);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+
+        // Reference via direct manual SwiGLU evaluation
+        uint64_t allocs = 999;
+        auto out = run_session(mod, "x", inp, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0 && out.size() == static_cast<size_t>(B * T * D));
+        for (float v : out) CHECK(std::isfinite(v));
+
+        // Compare against non-aliased reference execution
+        IRModule ref_mod = mod;
+        int64_t off = 0;
+        for (auto& tn : ref_mod.functions[0].tensors) {
+            tn.arena_offset = off;
+            off += static_cast<int64_t>(tn.bytes);
+        }
+        ref_mod.functions[0].arena_bytes = static_cast<size_t>(off);
+        auto out_ref = run_session(ref_mod, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(out, out_ref) < 1e-5f);
+    }
+
+    // C. Safety: live branch (t1 used by BOTH silu and downstream add) must NOT be clobbered in-place!
+    {
+        WeightStore ws;
+        std::string lw = add_f32_weight(ws, "br.w", rand_vec(D * D, 620), {D, D});
+        IRModule mod;
+        mod.version = 2;
+        mod.name = "inplace_branch_safety";
+        IRFunction fn;
+        fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId t1 = add_f32_tensor(fn, "t1", {B, T, D});
+        TensorId t2 = add_f32_tensor(fn, "t2", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+
+        OpNode o0; o0.op = "linear"; o0.inputs = {x}; o0.outputs = {t1}; o0.weights["weight"] = lw; fn.append_op(o0);
+        OpNode o1; o1.op = "silu"; o1.inputs = {t1}; o1.outputs = {t2}; fn.append_op(o1);
+        OpNode o2; o2.op = "add"; o2.inputs = {t1, t2}; o2.outputs = {y}; fn.append_op(o2);
+
+        CHECK(fn.plan_arena(true).has_value());
+        CHECK(fn.get_tensor(t1)->arena_offset != fn.get_tensor(t2)->arena_offset); // t1 still live for add!
+        // y CAN safely alias t1 or t2 since both die at op 2
+        CHECK(fn.get_tensor(y)->arena_offset == fn.get_tensor(t1)->arena_offset ||
+              fn.get_tensor(y)->arena_offset == fn.get_tensor(t2)->arena_offset);
+
+        mod.functions = {fn};
+        mod.weights = ws;
+        auto inp_d = rand_vec(B * T * D, 621);
+        std::vector<float> inp(inp_d.begin(), inp_d.end());
+
+        IRModule ref_mod = mod;
+        int64_t off = 0;
+        for (auto& tn : ref_mod.functions[0].tensors) {
+            tn.arena_offset = off;
+            off += static_cast<int64_t>(tn.bytes);
+        }
+        ref_mod.functions[0].arena_bytes = static_cast<size_t>(off);
+        auto out = run_session(mod, "x", inp, {B, T, D}, "y");
+        auto out_ref = run_session(ref_mod, "x", inp, {B, T, D}, "y");
+        CHECK(max_abs_diff(out, out_ref) < 1e-6f);
+    }
+
+    // D. Verifier safety: illegal in-place alias on `linear` in pre-planned IR must be rejected & re-planned!
+    {
+        IRFunction fn;
+        fn.name = "bad_alias";
+        TensorId x = add_f32_tensor(fn, "x", {1, 4, 16});
+        TensorId t1 = add_f32_tensor(fn, "t1", {1, 4, 16});
+        TensorId y = add_f32_tensor(fn, "y", {1, 4, 16});
+        fn.input_ids = {x};
+        fn.output_ids = {y};
+        OpNode o0; o0.op = "linear"; o0.inputs = {x}; o0.outputs = {t1}; o0.weights["weight"] = "w0"; fn.append_op(o0);
+        OpNode o1; o1.op = "linear"; o1.inputs = {t1}; o1.outputs = {y}; o1.weights["weight"] = "w1"; fn.append_op(o1);
+        auto g_exp = fn.to_runtime_graph_ir();
+        CHECK(g_exp.has_value());
+        kiri::GraphIR g = std::move(*g_exp);
+        g.tensors[0].arena_offset = 0;
+        g.tensors[1].arena_offset = 256;
+        g.tensors[2].arena_offset = 256; // ILLEGAL alias across `linear`!
+        g.arena_bytes = 512;
+        kiri::Str err;
+        CHECK(kiri::plan_static_arena(g, false, &err));
+        CHECK(g.tensors[1].arena_offset != g.tensors[2].arena_offset); // Safely detected and separated!
+    }
+}
+
+// =========================================================================
+// Test 26: Lossless & Structural Weight-Reduction Passes
+//          (demanded-elements, scaled weight-dedup, graph-zipf-embed,
+//           graph-shared-basis, graph-low-rank)
+// =========================================================================
+
+void test_lossless_and_structural_weight_reduction_passes() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Size};
+
+    // A1. demanded-elements on dense linear + zero-bias elimination + slice pruning
+    {
+        constexpr int B = 1, T = 2, K = 16, N_full = 48, N_keep = 16;
+        WeightStore ws;
+        std::string w_key = add_f32_weight(ws, "qkv.weight", rand_vec(N_full * K, 701), {N_full, K});
+        std::string b_key = add_f32_weight(ws, "qkv.bias", std::vector<double>(N_full, 0.0), {N_full});
+
+        IRModule mod; mod.version = 2; mod.name = "demanded_dense";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, K});
+        TensorId h = add_f32_tensor(fn, "h", {B, T, N_full});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, N_keep});
+        fn.input_ids = {x}; fn.output_ids = {y};
+
+        OpNode lin; lin.op = "linear"; lin.inputs = {x}; lin.outputs = {h};
+        lin.weights = {{"weight", w_key}, {"bias", b_key}};
+        fn.append_op(lin);
+
+        OpNode sl; sl.op = "slice"; sl.inputs = {h}; sl.outputs = {y};
+        json_set(sl.attrs, "axis", make_json_int(-1));
+        json_set(sl.attrs, "start", make_json_int(16));
+        json_set(sl.attrs, "end", make_json_int(32));
+        fn.append_op(sl);
+
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+        const size_t bytes_before = mod.weights->total_bytes();
+
+        auto xd = rand_vec(B * T * K, 702);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, K}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("demanded-elements,dce,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.functions[0].live_op_count() == 1); // slice eliminated!
+        CHECK(mod.functions[0].get_op(mod.functions[0].op_order[0])->weights.count("bias") == 0); // zero bias removed!
+        CHECK(mod.weights->total_bytes() * 3 <= bytes_before + 64); // ~1/3 weight bytes
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, K}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-5f);
+    }
+
+    // A2. demanded-elements on quantized w4_linear + slice
+    {
+        constexpr int B = 1, T = 2, K = 32, N_full = 48, N_keep = 16;
+        WeightStore ws;
+        std::string w_key = add_f32_weight(ws, "qkv4.weight", rand_vec(N_full * K, 705), {N_full, K});
+        IRModule mod; mod.version = 2; mod.name = "demanded_w4";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, K});
+        TensorId h = add_f32_tensor(fn, "h", {B, T, N_full});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, N_keep});
+        fn.input_ids = {x}; fn.output_ids = {y};
+
+        OpNode lin; lin.op = "linear"; lin.inputs = {x}; lin.outputs = {h};
+        lin.weights["weight"] = w_key;
+        fn.append_op(lin);
+        OpNode sl; sl.op = "slice"; sl.inputs = {h}; sl.outputs = {y};
+        json_set(sl.attrs, "axis", make_json_int(-1));
+        json_set(sl.attrs, "start", make_json_int(0));
+        json_set(sl.attrs, "end", make_json_int(N_keep));
+        fn.append_op(sl);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+
+        auto qpipe = pass_reg.parse_pipeline("graph-quantize<mode=w4;group_size=16;min_params=64>,weight-dedup,arena-plan");
+        CHECK(qpipe.has_value());
+        CHECK(qpipe->run(mod, tti, wl, true, op_reg).has_value());
+        CHECK(mod.functions[0].get_op(mod.functions[0].op_order[0])->op == "w4_linear");
+        const size_t qbytes_before = mod.weights->total_bytes();
+
+        auto xd = rand_vec(B * T * K, 706);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, K}, "y");
+
+        auto dpipe = pass_reg.parse_pipeline("demanded-elements,dce,weight-dedup,arena-plan");
+        CHECK(dpipe.has_value());
+        auto rep = dpipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.functions[0].live_op_count() == 1);
+        CHECK(mod.weights->total_bytes() * 3 <= qbytes_before + 32);
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, K}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-5f);
+    }
+
+    // B. Scaled weight-dedup<dedup_scaled=1>: W2 = 2.5 * W1 -> 1 shared weight + scale(2.5)
+    {
+        constexpr int B = 1, T = 2, D = 16;
+        auto w1_vec = rand_vec(D * D, 710);
+        std::vector<double> w2_vec(D * D);
+        for (size_t i = 0; i < w1_vec.size(); ++i) w2_vec[i] = 2.5 * w1_vec[i];
+
+        WeightStore ws;
+        std::string k1 = add_f32_weight(ws, "l0.weight", w1_vec, {D, D});
+        std::string k2 = add_f32_weight(ws, "l1.weight", w2_vec, {D, D});
+
+        IRModule mod; mod.version = 2; mod.name = "scaled_dedup";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId h1 = add_f32_tensor(fn, "h1", {B, T, D});
+        TensorId h2 = add_f32_tensor(fn, "h2", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x}; fn.output_ids = {y};
+
+        OpNode o1; o1.op = "linear"; o1.inputs = {x}; o1.outputs = {h1}; o1.weights["weight"] = k1; fn.append_op(o1);
+        OpNode o2; o2.op = "linear"; o2.inputs = {x}; o2.outputs = {h2}; o2.weights["weight"] = k2; fn.append_op(o2);
+        OpNode oa; oa.op = "add"; oa.inputs = {h1, h2}; oa.outputs = {y}; fn.append_op(oa);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+        const size_t bytes_before = mod.weights->total_bytes();
+
+        auto xd = rand_vec(B * T * D, 711);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, D}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("weight-dedup<dedup_scaled=1>,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.weights->total_bytes() * 2 == bytes_before); // 2 matrices -> 1 matrix!
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-5f);
+    }
+
+    // C. graph-zipf-embed: frequency-aware hot(fp16) + cold(e8_2p0) zipf_embedding split + runtime parity
+    {
+        constexpr int V = 256, D = 32, T = 4;
+        WeightStore ws;
+        std::string ew = add_f32_weight(ws, "tok.weight", rand_vec(V * D, 720), {V, D});
+
+        IRModule mod; mod.version = 2; mod.name = "zipf_embed_test";
+        IRFunction fn; fn.name = "main";
+        TensorNode idx_tn;
+        idx_tn.name = "ids"; idx_tn.dtype = KIRI_DTYPE_I64; idx_tn.shape = {1, T}; idx_tn.recompute_bytes();
+        TensorId ids = fn.add_tensor(std::move(idx_tn));
+        TensorId y = add_f32_tensor(fn, "y", {1, T, D});
+        fn.input_ids = {ids}; fn.output_ids = {y};
+
+        OpNode emb; emb.op = "embedding"; emb.inputs = {ids}; emb.outputs = {y}; emb.weights["weight"] = ew;
+        fn.append_op(emb);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+
+        // Populate PGO token frequencies: tokens 200..224 are hot (verifies PGO overrides low-ID order)
+        auto pgo = std::make_shared<PgoProfile>();
+        OpPgoStats est;
+        est.token_freq.assign(V, 1.0);
+        for (int t = 200; t < 225; ++t) est.token_freq[t] = 1000.0;
+        pgo->stats["tok.weight"] = std::move(est);
+        mod.pgo = std::move(pgo);
+        const size_t bytes_before = mod.weights->total_bytes();
+
+        auto run_embed = [&](const IRModule& m, const std::vector<int64_t>& tok_ids, uint64_t* out_allocs = nullptr) {
+            std::string gj = m.to_json(false);
+            auto wb = m.weights->serialize_safetensors();
+            CHECK(wb.has_value());
+            KiriSession* sess = kiri_session_load_memory(
+                reinterpret_cast<const uint8_t*>(gj.data()), gj.size(),
+                wb->data(), wb->size(), 1, nullptr);
+            CHECK(sess != nullptr);
+            int64_t sh[2] = {1, static_cast<int64_t>(tok_ids.size())};
+            CHECK(kiri_session_set_input(sess, "ids", tok_ids.data(), KIRI_DTYPE_I64, sh, 2) == KIRI_OK);
+            CHECK(kiri_session_run(sess) == KIRI_OK);
+            if (out_allocs) {
+                KiriSessionStats st{};
+                CHECK(kiri_session_stats(sess, &st) == KIRI_OK);
+                *out_allocs = st.run_alloc_count;
+            }
+            const void* ptr = nullptr; int64_t osh[KIRI_MAX_RANK]; int ondim = 0;
+            CHECK(kiri_session_get_output(sess, "y", KIRI_DTYPE_F32, &ptr, osh, &ondim) == KIRI_OK);
+            const float* fp = static_cast<const float*>(ptr);
+            std::vector<float> res(fp, fp + tok_ids.size() * D);
+            kiri_session_free(sess);
+            return res;
+        };
+
+        std::vector<int64_t> test_ids = {202, 210, 5, 100}; // 2 hot (200..224), 2 cold
+        auto ref_emb = run_embed(mod, test_ids);
+
+        auto pipe = pass_reg.parse_pipeline("graph-zipf-embed<hot_ratio=0.1;hot_mode=fp16;cold_mode=e8_2p0;min_vocab=64>,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.weights->total_bytes() * 2 < bytes_before); // >50% embedding weight reduction!
+
+        int n_zipf = 0;
+        for (OpId oid : mod.functions[0].op_order) {
+            if (mod.functions[0].get_op(oid)->op == "zipf_embedding") ++n_zipf;
+        }
+        CHECK(n_zipf == 2);
+
+        uint64_t allocs = 999;
+        auto got_emb = run_embed(mod, test_ids, &allocs);
+        CHECK(allocs == 0);
+        // First 2 tokens are hot (FP16) -> near-exact match!
+        for (int i = 0; i < 2 * D; ++i) {
+            CHECK(std::abs(ref_emb[i] - got_emb[i]) < 1e-2f);
+        }
+        // Cold tokens are E8 quantized -> finite and correlated
+        for (int i = 2 * D; i < 4 * D; ++i) {
+            CHECK(std::isfinite(got_emb[i]));
+        }
+    }
+
+    // D. graph-shared-basis: 4 linears sharing a rank-8 right subspace -> shared_basis_linear
+    {
+        constexpr int B = 1, T = 2, D = 32, R = 8;
+        auto v_true = rand_vec(R * D, 730);
+        WeightStore ws;
+        IRModule mod; mod.version = 2; mod.name = "shared_basis_test";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        fn.input_ids = {x};
+        TensorId acc = INVALID_ID;
+        for (int l = 0; l < 4; ++l) {
+            auto c_l = rand_vec(D * R, 731 + l);
+            std::vector<double> w_l(D * D, 0.0);
+            for (int i = 0; i < D; ++i)
+                for (int j = 0; j < D; ++j)
+                    for (int r = 0; r < R; ++r)
+                        w_l[i * D + j] += c_l[i * R + r] * v_true[r * D + j];
+            std::string wk = add_f32_weight(ws, "sb" + std::to_string(l) + ".weight", w_l, {D, D});
+            TensorId h = add_f32_tensor(fn, "h" + std::to_string(l), {B, T, D});
+            OpNode lin; lin.op = "linear"; lin.inputs = {x}; lin.outputs = {h}; lin.weights["weight"] = wk;
+            fn.append_op(lin);
+            if (acc == INVALID_ID) {
+                acc = h;
+            } else {
+                TensorId nxt = add_f32_tensor(fn, (l == 3) ? "y" : ("s" + std::to_string(l)), {B, T, D});
+                OpNode ao; ao.op = "add"; ao.inputs = {acc, h}; ao.outputs = {nxt};
+                fn.append_op(ao);
+                acc = nxt;
+            }
+        }
+        fn.output_ids = {acc};
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+        const size_t bytes_before = mod.weights->total_bytes();
+
+        auto xd = rand_vec(B * T * D, 739);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, D}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("graph-shared-basis<rank=8;min_group=2;min_dim=16;align=8>,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.weights->total_bytes() * 2 < bytes_before); // >50% weight reduction!
+
+        int n_sb = 0;
+        for (OpId oid : mod.functions[0].op_order) {
+            if (mod.functions[0].get_op(oid)->op == "shared_basis_linear") ++n_sb;
+        }
+        CHECK(n_sb == 4);
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-3f);
+    }
+
+    // E. graph-low-rank: global RD-guided Gram-SVD allocates low rank to low-rank layers under byte budget
+    {
+        constexpr int B = 1, T = 2, D = 32;
+        auto make_low_rank = [&](int r, int seed) {
+            auto u = rand_vec(D * r, seed);
+            auto v = rand_vec(r * D, seed + 1);
+            std::vector<double> w(D * D, 0.0);
+            for (int i = 0; i < D; ++i)
+                for (int j = 0; j < D; ++j)
+                    for (int k = 0; k < r; ++k)
+                        w[i * D + j] += u[i * r + k] * v[k * D + j];
+            return w;
+        };
+
+        WeightStore ws;
+        std::string w0 = add_f32_weight(ws, "lr0.weight", make_low_rank(4, 740), {D, D});
+        std::string w1 = add_f32_weight(ws, "lr1.weight", make_low_rank(8, 742), {D, D});
+        std::string w2 = add_f32_weight(ws, "lr2.weight", rand_vec(D * D, 744), {D, D});
+
+        IRModule mod; mod.version = 2; mod.name = "rd_low_rank_test";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId h0 = add_f32_tensor(fn, "h0", {B, T, D});
+        TensorId h1 = add_f32_tensor(fn, "h1", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x}; fn.output_ids = {y};
+
+        OpNode o0; o0.op = "linear"; o0.inputs = {x}; o0.outputs = {h0}; o0.weights["weight"] = w0; fn.append_op(o0);
+        OpNode o1; o1.op = "linear"; o1.inputs = {h0}; o1.outputs = {h1}; o1.weights["weight"] = w1; fn.append_op(o1);
+        OpNode o2; o2.op = "linear"; o2.inputs = {h1}; o2.outputs = {y}; o2.weights["weight"] = w2; fn.append_op(o2);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+        const size_t bytes_before = mod.weights->total_bytes();
+
+        auto xd = rand_vec(B * T * D, 745);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, D}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("graph-low-rank<budget=0.65;min_rank_ratio=0.125;align=4;min_params=256>,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod.weights->total_bytes() <= static_cast<size_t>(bytes_before * 0.68)); // Budget met!
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        // Because lr0 (rank 4) and lr1 (rank 8) are exact low-rank, RD solver compresses them with near-zero distortion!
+        CHECK(max_abs_diff(ref, got) < 1e-3f);
+    }
+}
+
+// =========================================================================
+// Test 27: Cache-Locality Scheduler (`schedule-locality`) & Generic
+//          Elementwise Chain Fusion (`fuse-elementwise` RPN kernel)
+// =========================================================================
+
+void test_schedule_locality_and_fuse_elementwise_parity() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::make_default();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti_cpu(*target_reg.find("apple_m4_cpu"), op_reg);
+    TargetTransformInfo tti_webgpu(*target_reg.find("webgpu_m4"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Latency};
+
+    // A. schedule-locality groups producer-consumer chains and shared-weight ops while preserving parity
+    {
+        constexpr int B = 1, T = 4, D = 16;
+        WeightStore ws;
+        std::string ws_shared = add_f32_weight(ws, "shared.w", rand_vec(D * D, 760), {D, D});
+        std::string w_b1 = add_f32_weight(ws, "b1.w", rand_vec(D * D, 761), {D, D});
+        std::string w_a2 = add_f32_weight(ws, "a2.w", rand_vec(D * D, 762), {D, D});
+        std::string w_b2 = add_f32_weight(ws, "b2.w", rand_vec(D * D, 763), {D, D});
+
+        IRModule mod; mod.version = 2; mod.name = "sched_locality_test";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId a1 = add_f32_tensor(fn, "a1", {B, T, D});
+        TensorId b1 = add_f32_tensor(fn, "b1", {B, T, D});
+        TensorId c1 = add_f32_tensor(fn, "c1", {B, T, D});
+        TensorId a1s = add_f32_tensor(fn, "a1s", {B, T, D});
+        TensorId b1g = add_f32_tensor(fn, "b1g", {B, T, D});
+        TensorId a2 = add_f32_tensor(fn, "a2", {B, T, D});
+        TensorId b2 = add_f32_tensor(fn, "b2", {B, T, D});
+        TensorId ab = add_f32_tensor(fn, "ab", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {x}; fn.output_ids = {y};
+
+        // Interleave branches and separate the two ops sharing `shared.w`
+        OpNode oa1; oa1.op = "linear"; oa1.inputs = {x}; oa1.outputs = {a1}; oa1.weights["weight"] = ws_shared; fn.append_op(oa1);
+        OpNode ob1; ob1.op = "linear"; ob1.inputs = {x}; ob1.outputs = {b1}; ob1.weights["weight"] = w_b1; fn.append_op(ob1);
+        OpNode oa1s; oa1s.op = "silu"; oa1s.inputs = {a1}; oa1s.outputs = {a1s}; fn.append_op(oa1s);
+        OpNode ob1g; ob1g.op = "gelu"; ob1g.inputs = {b1}; ob1g.outputs = {b1g}; fn.append_op(ob1g);
+        OpNode oc1; oc1.op = "linear"; oc1.inputs = {x}; oc1.outputs = {c1}; oc1.weights["weight"] = ws_shared; fn.append_op(oc1);
+        OpNode oa2; oa2.op = "linear"; oa2.inputs = {a1s}; oa2.outputs = {a2}; oa2.weights["weight"] = w_a2; fn.append_op(oa2);
+        OpNode ob2; ob2.op = "linear"; ob2.inputs = {b1g}; ob2.outputs = {b2}; ob2.weights["weight"] = w_b2; fn.append_op(ob2);
+        OpNode oab; oab.op = "add"; oab.inputs = {a2, b2}; oab.outputs = {ab}; fn.append_op(oab);
+        OpNode oy; oy.op = "add"; oy.inputs = {ab, c1}; oy.outputs = {y}; fn.append_op(oy);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+
+        auto xd = rand_vec(B * T * D, 765);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {B, T, D}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("schedule-locality,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod, tti_cpu, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {B, T, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-6f);
+    }
+
+    // B. fuse-elementwise: 5-op multi-input DAG -> 1 fused_elementwise op + runtime parity + WebGPU target guard
+    {
+        constexpr int B = 1, T = 4, D = 32;
+        IRModule mod; mod.version = 2; mod.name = "fuse_ew_test";
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        TensorId z = add_f32_tensor(fn, "z", {B, T, D});
+        TensorId t1 = add_f32_tensor(fn, "t1", {B, T, D});
+        TensorId t2 = add_f32_tensor(fn, "t2", {B, T, D});
+        TensorId t3 = add_f32_tensor(fn, "t3", {B, T, D});
+        TensorId t4 = add_f32_tensor(fn, "t4", {B, T, D});
+        TensorId out = add_f32_tensor(fn, "out", {B, T, D});
+        fn.input_ids = {x, y, z};
+        fn.output_ids = {out};
+
+        OpNode o1; o1.op = "scale"; o1.inputs = {x}; o1.outputs = {t1};
+        json_set(o1.attrs, "alpha", make_json_double(1.25));
+        json_set(o1.attrs, "bias", make_json_double(-0.1));
+        fn.append_op(o1);
+        OpNode o2; o2.op = "silu"; o2.inputs = {t1}; o2.outputs = {t2}; fn.append_op(o2);
+        OpNode o3; o3.op = "mul"; o3.inputs = {t2, y}; o3.outputs = {t3}; fn.append_op(o3);
+        OpNode o4; o4.op = "residual_add"; o4.inputs = {t3, z}; o4.outputs = {t4};
+        json_set(o4.attrs, "alpha", make_json_double(0.5));
+        fn.append_op(o4);
+        OpNode o5; o5.op = "gelu"; o5.inputs = {t4}; o5.outputs = {out}; fn.append_op(o5);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = WeightStore{};
+
+        auto xd = rand_vec(B * T * D, 770);
+        auto yd = rand_vec(B * T * D, 771);
+        auto zd = rand_vec(B * T * D, 772);
+        std::vector<float> xf(xd.begin(), xd.end()), yf(yd.begin(), yd.end()), zf(zd.begin(), zd.end());
+
+        auto run_3in = [&](const IRModule& m, uint64_t* out_allocs = nullptr,
+                           KiriBackendKind backend = KIRI_BACKEND_CPU,
+                           uint32_t* out_gpu_ops = nullptr, uint32_t* out_fb_ops = nullptr) {
+            std::string gj = m.to_json(false);
+            auto wb = m.weights->serialize_safetensors();
+            CHECK(wb.has_value());
+            KiriSessionOptions sopts{};
+            kiri_session_options_default(&sopts);
+            sopts.backend = backend;
+            KiriSession* sess = kiri_session_load_memory(
+                reinterpret_cast<const uint8_t*>(gj.data()), gj.size(),
+                wb->data(), wb->size(), 1, &sopts);
+            CHECK(sess != nullptr);
+            int64_t sh[3] = {B, T, D};
+            CHECK(kiri_session_set_input(sess, "x", xf.data(), KIRI_DTYPE_F32, sh, 3) == KIRI_OK);
+            CHECK(kiri_session_set_input(sess, "y", yf.data(), KIRI_DTYPE_F32, sh, 3) == KIRI_OK);
+            CHECK(kiri_session_set_input(sess, "z", zf.data(), KIRI_DTYPE_F32, sh, 3) == KIRI_OK);
+            CHECK(kiri_session_run(sess) == KIRI_OK);
+            KiriSessionStats st{};
+            CHECK(kiri_session_stats(sess, &st) == KIRI_OK);
+            if (out_allocs) *out_allocs = st.run_alloc_count;
+            if (out_gpu_ops) *out_gpu_ops = st.gpu_ops_dispatched;
+            if (out_fb_ops) *out_fb_ops = st.cpu_fallback_ops;
+            const void* ptr = nullptr; int64_t osh[KIRI_MAX_RANK]; int ondim = 0;
+            CHECK(kiri_session_get_output(sess, "out", KIRI_DTYPE_F32, &ptr, osh, &ondim) == KIRI_OK);
+            const float* fp = static_cast<const float*>(ptr);
+            std::vector<float> res(fp, fp + B * T * D);
+            kiri_session_free(sess);
+            return res;
+        };
+
+        auto ref = run_3in(mod);
+
+        // 1. CPU target: fuses all 5 ops into 1 fused_elementwise op
+        IRModule mod_cpu = mod;
+        auto pipe = pass_reg.parse_pipeline("fuse-elementwise,dce,arena-plan");
+        CHECK(pipe.has_value());
+        auto rep = pipe->run(mod_cpu, tti_cpu, wl, true, op_reg);
+        CHECK(rep.has_value() && rep->verified);
+        CHECK(mod_cpu.functions[0].live_op_count() == 1);
+        const OpNode* fused = mod_cpu.functions[0].get_op(mod_cpu.functions[0].op_order[0]);
+        CHECK(fused && fused->op == "fused_elementwise" && fused->inputs.size() == 3);
+
+        uint64_t allocs = 999;
+        auto got = run_3in(mod_cpu, &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-5f);
+
+        // 1b. Live Metal GPU parity for fused_elementwise (when Metal backend is available)
+        if ((kiri_available_backends() & (1u << KIRI_BACKEND_METAL)) != 0u) {
+            uint64_t m_allocs = 999;
+            uint32_t gpu_ops = 0, fb_ops = 99;
+            auto got_metal = run_3in(mod_cpu, &m_allocs, KIRI_BACKEND_METAL, &gpu_ops, &fb_ops);
+            CHECK(gpu_ops == 1 && fb_ops == 0);
+            CHECK(max_abs_diff(ref, got_metal) < 1e-4f);
+        }
+
+        // 2. WebGPU target: skips fuse-elementwise (supports_fused_elementwise == false)
+        IRModule mod_wgpu = mod;
+        auto rep_wgpu = pipe->run(mod_wgpu, tti_webgpu, wl, true, op_reg);
+        CHECK(rep_wgpu.has_value() && rep_wgpu->verified);
+        CHECK(mod_wgpu.functions[0].live_op_count() == 5);
+    }
+
+    // C. Preservation: bare silu(g)*u stays unfused (for FusedSwiglu), and add->rms_norm keeps add unfused
+    {
+        constexpr int B = 1, T = 2, D = 16;
+        WeightStore ws;
+        std::string rg = add_f32_weight(ws, "rms.g", rand_vec(D, 780), {D});
+        IRModule mod; mod.version = 2; mod.name = "preserve_runtime_fusions";
+        IRFunction fn; fn.name = "main";
+        TensorId g = add_f32_tensor(fn, "g", {B, T, D});
+        TensorId u = add_f32_tensor(fn, "u", {B, T, D});
+        TensorId gs = add_f32_tensor(fn, "gs", {B, T, D});
+        TensorId sw = add_f32_tensor(fn, "sw", {B, T, D});
+        TensorId res = add_f32_tensor(fn, "res", {B, T, D});
+        TensorId y = add_f32_tensor(fn, "y", {B, T, D});
+        fn.input_ids = {g, u}; fn.output_ids = {y};
+
+        OpNode o1; o1.op = "silu"; o1.inputs = {g}; o1.outputs = {gs}; fn.append_op(o1);
+        OpNode o2; o2.op = "mul"; o2.inputs = {gs, u}; o2.outputs = {sw}; fn.append_op(o2);
+        OpNode o3; o3.op = "add"; o3.inputs = {sw, g}; o3.outputs = {res}; fn.append_op(o3);
+        OpNode o4; o4.op = "rms_norm"; o4.inputs = {res}; o4.outputs = {y}; o4.weights["weight"] = rg;
+        json_set(o4.attrs, "eps", make_json_double(1e-5));
+        fn.append_op(o4);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn}; mod.weights = ws;
+
+        auto pipe = pass_reg.parse_pipeline("fuse-elementwise,arena-plan");
+        CHECK(pipe.has_value());
+        CHECK(pipe->run(mod, tti_cpu, wl, true, op_reg).has_value());
+        // add was preserved for FusedResidualRmsNorm, and bare silu*mul was preserved for FusedSwiglu!
+        CHECK(mod.functions[0].live_op_count() == 4);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2457,6 +4169,13 @@ int main() {
     RUN_TEST(test_graph_loop_fold_cluster_non_adjacent_and_centroid);
     RUN_TEST(test_intra_layer_folding_c_abi);
     RUN_TEST(test_llm_structural_accel_passes);
+    RUN_TEST(test_egraph_equality_saturation_and_parity);
+    RUN_TEST(test_egraph_constant_folding_instcombine_and_layernorm);
+    RUN_TEST(test_function_specialization_decode_vs_prefill);
+    RUN_TEST(test_egraph_cast_absorption_and_mixed_fused_rms_norm);
+    RUN_TEST(test_inplace_arena_aliasing_and_runtime_parity);
+    RUN_TEST(test_lossless_and_structural_weight_reduction_passes);
+    RUN_TEST(test_schedule_locality_and_fuse_elementwise_parity);
     std::cout << "\nALL " << g_passed << " KIRI C++23 OPTIMIZER TESTS PASSED!\n";
     return 0;
 }

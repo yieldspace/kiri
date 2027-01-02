@@ -46,6 +46,7 @@ kiri::json::Value TargetSpec::to_json_value() const {
     json_set(obj, "supports_horizontal_linear_fuse", make_json_bool(supports_horizontal_linear_fuse));
     json_set(obj, "supports_shared_fwht", make_json_bool(supports_shared_fwht));
     json_set(obj, "supports_f16_arena", make_json_bool(supports_f16_arena));
+    json_set(obj, "supports_fused_elementwise", make_json_bool(supports_fused_elementwise));
     json_set(obj, "factorize_speedup_guard", make_json_double(factorize_speedup_guard));
     kiri::json::Value dq = make_json_object();
     for (const auto& [bits, factor] : dequant_overhead) {
@@ -230,6 +231,10 @@ bool TargetTransformInfo::is_op_legal(const OpNode& op, std::string* reason) con
         if (reason) *reason = "target does not support fused_residual";
         return false;
     }
+    if (op.op == "fused_elementwise" && !spec_.supports_fused_elementwise) {
+        if (reason) *reason = "target does not support fused_elementwise";
+        return false;
+    }
     return true;
 }
 
@@ -303,6 +308,7 @@ std::expected<std::string, std::string> TargetRegistry::register_target_from_jso
     if (root.find("supports_horizontal_linear_fuse")) ts.supports_horizontal_linear_fuse = root.get_bool("supports_horizontal_linear_fuse", ts.supports_horizontal_linear_fuse);
     if (root.find("supports_shared_fwht")) ts.supports_shared_fwht = root.get_bool("supports_shared_fwht", ts.supports_shared_fwht);
     if (root.find("supports_f16_arena")) ts.supports_f16_arena = root.get_bool("supports_f16_arena", ts.supports_f16_arena);
+    if (root.find("supports_fused_elementwise")) ts.supports_fused_elementwise = root.get_bool("supports_fused_elementwise", ts.supports_fused_elementwise);
     if (root.find("factorize_speedup_guard")) ts.factorize_speedup_guard = root.get_double("factorize_speedup_guard", ts.factorize_speedup_guard);
 
     if (const auto* lo = root.find("legal_ops"); lo && lo->is_array()) {
@@ -375,6 +381,7 @@ TargetRegistry TargetRegistry::make_default() {
         s.supports_fused_act = fused_act;
         s.supports_fused_residual = fused_res;
         s.supports_horizontal_linear_fuse = horiz;
+        s.supports_fused_elementwise = (bk != BackendKind::WebGpu);
         reg.register_target(std::move(s));
     };
 

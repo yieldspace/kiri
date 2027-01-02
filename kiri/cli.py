@@ -195,6 +195,9 @@ def _opt_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "passes": args.passes,
         "precision": args.precision,
         "embedding_precision": args.embedding_precision,
+        "hot_vocab_ratio": args.hot_vocab_ratio,
+        "hot_embedding_precision": args.hot_embedding_precision,
+        "cold_embedding_precision": args.cold_embedding_precision,
         "auto_fp16": args.auto_fp16,
         "low_rank_residual": args.low_rank_residual,
         "entropy_weight": args.entropy_weight,
@@ -224,6 +227,11 @@ def _opt_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "bypass_scope": args.bypass_scope,
         "share_kv_stride": args.share_kv_stride,
         "lm_head_rank": args.lm_head_rank,
+        "low_rank_weight_budget": args.low_rank_weight_budget,
+        "share_linear_basis": args.share_linear_basis,
+        "shared_basis_rank_ratio": args.shared_basis_rank_ratio,
+        "dedup_scaled_weights": args.dedup_scaled_weights,
+        "specialize_decode": args.specialize_decode,
         "generate_draft": args.generate_draft,
         "draft_keep_ratio": args.draft_keep_ratio,
         "draft_bypass_scope": args.draft_bypass_scope,
@@ -367,6 +375,27 @@ def _add_opt_flags(p: argparse.ArgumentParser) -> None:
         metavar="MODE",
         help="Embedding & tied output head precision (same choices as --precision)",
     )
+    g_cmp.add_argument(
+        "--hot-vocab-ratio",
+        type=float,
+        default=None,
+        metavar="RATIO",
+        help="Fraction of frequent vocab rows kept at higher precision (e.g. 0.1; enables frequency-split embedding)",
+    )
+    g_cmp.add_argument(
+        "--hot-embedding-precision",
+        type=_parse_precision,
+        default=None,
+        metavar="MODE",
+        help="Precision for hot vocabulary rows in frequency-split embedding (default: fp16)",
+    )
+    g_cmp.add_argument(
+        "--cold-embedding-precision",
+        type=_parse_precision,
+        default=None,
+        metavar="MODE",
+        help="Precision for cold vocabulary rows in frequency-split embedding (default: 2bit)",
+    )
     g_cmp.add_argument("--auto-fp16", action="store_true", help="Automatically lower activations/weights to FP16 (keeps norms/softmax/I/O FP32)")
     g_cmp.add_argument("--group-size", type=int, default=None, help="Weights per quantization scale group (default: 128)")
     g_cmp.add_argument("--scale-format", choices=("fp16", "compact"), default=None, help="Scale storage format for 1-3bit layers: fp16 or compact 8-bit (default: fp16)")
@@ -406,6 +435,11 @@ def _add_opt_flags(p: argparse.ArgumentParser) -> None:
     g_str.add_argument("--bypass-scope", choices=("all", "attn", "mlp"), default=None, help="Residual bypass scope: all, attn (attention only), or mlp (MLP only)")
     g_str.add_argument("--share-kv-stride", type=int, default=None, metavar="K", help="Cross-Layer KV sharing stride across attention layers (e.g. 2)")
     g_str.add_argument("--lm-head-rank", type=int, default=None, metavar="RANK", help="Low-rank SVD bottleneck rank for large-vocab lm_head")
+    g_str.add_argument("--low-rank-weight-budget", type=float, default=None, metavar="RATIO", help="Fraction of dense linear weight bytes to keep via global rate-distortion SVD (e.g. 0.75)")
+    g_str.add_argument("--share-linear-basis", action="store_true", help="Share a common input-projection basis across same-width linear layers")
+    g_str.add_argument("--shared-basis-rank-ratio", type=float, default=None, metavar="RATIO", help="Fraction of input width kept in shared linear basis (default: 0.5; implies --share-linear-basis)")
+    g_str.add_argument("--dedup-scaled-weights", action="store_true", help="Deduplicate scalar-multiple weights (W2 = alpha * W1) into one shared weight + scale")
+    g_str.add_argument("--specialize-decode", action="store_true", help="Emit a dedicated T=1 decode-specialized function with simplified seq-axis ops and minimized arena")
     g_str.add_argument("--generate-draft", action="store_true", help="Generate zero-extra-byte self-speculative draft function in the same bundle")
     g_str.add_argument("--draft-keep-ratio", type=float, default=None, metavar="RATIO", help="Fraction of residual sub-blocks kept in generated draft (default: 0.5)")
     g_str.add_argument("--draft-bypass-scope", choices=("all", "attn", "mlp"), default=None, help="Residual bypass scope for generated draft (default: all)")

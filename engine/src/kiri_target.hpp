@@ -68,6 +68,7 @@ struct TargetSpec {
     bool supports_horizontal_linear_fuse = true;
     bool supports_shared_fwht = true;
     bool supports_f16_arena = true;
+    bool supports_fused_elementwise = true;
     double factorize_speedup_guard = 0.92;
 
     // Empty means all registered runtime ops are legal.

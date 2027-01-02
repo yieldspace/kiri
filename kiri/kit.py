@@ -843,6 +843,9 @@ def build_opt_pipeline(
     passes: Optional[str] = None,
     precision: Optional[str] = None,
     embedding_precision: Optional[str] = None,
+    hot_vocab_ratio: Optional[float] = None,
+    hot_embedding_precision: Optional[str] = None,
+    cold_embedding_precision: Optional[str] = None,
     auto_fp16: bool = False,
     low_rank_residual: Optional[int] = None,
     entropy_weight: Optional[float] = None,
@@ -873,6 +876,11 @@ def build_opt_pipeline(
     bypass_scope: Optional[str] = None,
     share_kv_stride: Optional[int] = None,
     lm_head_rank: Optional[int] = None,
+    low_rank_weight_budget: Optional[float] = None,
+    share_linear_basis: bool = False,
+    shared_basis_rank_ratio: Optional[float] = None,
+    dedup_scaled_weights: bool = False,
+    specialize_decode: bool = False,
     generate_draft: bool = False,
     draft_keep_ratio: Optional[float] = None,
     draft_bypass_scope: Optional[str] = None,
@@ -922,6 +930,11 @@ def build_opt_pipeline(
         prefix.append(f"graph-loop-fold<{';'.join(lopts)}{protect_opt}>")
     if keep_mlp_width is not None:
         prefix.append(f"graph-width-carve<budget={keep_mlp_width}{protect_opt}>")
+    if low_rank_weight_budget is not None:
+        prefix.append(f"graph-low-rank<budget={low_rank_weight_budget}{protect_opt}>")
+    if share_linear_basis or shared_basis_rank_ratio is not None:
+        rr = shared_basis_rank_ratio if shared_basis_rank_ratio is not None else 0.5
+        prefix.append(f"graph-shared-basis<rank_ratio={rr}{protect_opt}>")
     if has_quant_stage or merge_parallel_linears:
         prefix.extend(["dce", "identity-elim", "cse", "algebraic-simplify"])
     if merge_parallel_linears:
@@ -929,7 +942,20 @@ def build_opt_pipeline(
         if layer_rules:
             fopts.append(f"rules={layer_rules}")
         prefix.append(f"horizontal-linear-fuse<{';'.join(fopts)}{protect_opt}>")
-    if embedding_precision or embedding_rules:
+    if hot_vocab_ratio is not None or hot_embedding_precision or cold_embedding_precision:
+        zopts = [
+            f"hot_ratio={hot_vocab_ratio if hot_vocab_ratio is not None else 0.1}",
+            f"hot_mode={hot_embedding_precision or 'fp16'}",
+            f"cold_mode={cold_embedding_precision or '2bit'}",
+        ]
+        if group_size is not None:
+            zopts.append(f"group_size={group_size}")
+        if effort:
+            zopts.append(f"effort={effort}")
+        if no_rotation:
+            zopts.append("use_fwht=0")
+        prefix.append(f"graph-zipf-embed<{';'.join(zopts)}{protect_opt}>")
+    elif embedding_precision or embedding_rules:
         eopts = [f"mode={embedding_precision or '2bit'}"]
         if group_size is not None:
             eopts.append(f"group_size={group_size}")
@@ -983,6 +1009,11 @@ def build_opt_pipeline(
         prefix.append(f"graph-quantize<{';'.join(qopts)}{protect_opt}>")
     if auto_fp16:
         prefix.append(f"graph-mixed-precision<keep_io_f32=1{protect_opt}>")
+    if dedup_scaled_weights:
+        suffix.append("weight-dedup<dedup_scaled=1>")
+        suffix.append("arena-plan")
+    if specialize_decode:
+        suffix.append("specialize-fn")
     if (
         generate_draft
         or draft_keep_ratio is not None
@@ -2932,6 +2963,9 @@ class ModelAdapter:
         batch_size: int = 1,
         precision: Optional[str] = None,
         embedding_precision: Optional[str] = None,
+        hot_vocab_ratio: Optional[float] = None,
+        hot_embedding_precision: Optional[str] = None,
+        cold_embedding_precision: Optional[str] = None,
         auto_fp16: bool = False,
         merge_parallel_linears: bool = False,
         size_budget: Optional[Union[str, float, int]] = None,
@@ -2957,6 +2991,11 @@ class ModelAdapter:
         bypass_scope: Optional[str] = None,
         share_kv_stride: Optional[int] = None,
         lm_head_rank: Optional[int] = None,
+        low_rank_weight_budget: Optional[float] = None,
+        share_linear_basis: bool = False,
+        shared_basis_rank_ratio: Optional[float] = None,
+        dedup_scaled_weights: bool = False,
+        specialize_decode: bool = False,
         generate_draft: bool = False,
         draft_keep_ratio: Optional[float] = None,
         draft_bypass_scope: Optional[str] = None,
@@ -3052,6 +3091,14 @@ class ModelAdapter:
             keep_block_ratio is not None,
             share_kv_stride is not None,
             lm_head_rank is not None,
+            hot_vocab_ratio is not None,
+            hot_embedding_precision is not None,
+            cold_embedding_precision is not None,
+            low_rank_weight_budget is not None,
+            bool(share_linear_basis),
+            shared_basis_rank_ratio is not None,
+            bool(dedup_scaled_weights),
+            bool(specialize_decode),
             bool(generate_draft),
             draft_keep_ratio is not None,
             draft_lm_head_vocab is not None,
@@ -3072,6 +3119,9 @@ class ModelAdapter:
                     opt_level=base_opt_level,
                     precision=precision if precision is not None else prof_opts.get("precision"),
                     embedding_precision=embedding_precision if embedding_precision is not None else prof_opts.get("embedding_precision", prof_opts.get("embed_precision")),
+                    hot_vocab_ratio=hot_vocab_ratio if hot_vocab_ratio is not None else prof_opts.get("hot_vocab_ratio"),
+                    hot_embedding_precision=hot_embedding_precision if hot_embedding_precision is not None else prof_opts.get("hot_embedding_precision"),
+                    cold_embedding_precision=cold_embedding_precision if cold_embedding_precision is not None else prof_opts.get("cold_embedding_precision"),
                     auto_fp16=bool(auto_fp16 or prof_opts.get("auto_fp16", prof_opts.get("fp16", False))),
                     low_rank_residual=low_rank_residual if low_rank_residual is not None else prof_opts.get("low_rank_residual", prof_opts.get("residual_rank")),
                     entropy_weight=entropy_weight if entropy_weight is not None else prof_opts.get("entropy_weight"),
@@ -3102,6 +3152,11 @@ class ModelAdapter:
                     bypass_scope=bypass_scope,
                     share_kv_stride=share_kv_stride,
                     lm_head_rank=lm_head_rank,
+                    low_rank_weight_budget=low_rank_weight_budget if low_rank_weight_budget is not None else prof_opts.get("low_rank_weight_budget"),
+                    share_linear_basis=bool(share_linear_basis or prof_opts.get("share_linear_basis", False)),
+                    shared_basis_rank_ratio=shared_basis_rank_ratio if shared_basis_rank_ratio is not None else prof_opts.get("shared_basis_rank_ratio"),
+                    dedup_scaled_weights=bool(dedup_scaled_weights or prof_opts.get("dedup_scaled_weights", False)),
+                    specialize_decode=bool(specialize_decode or prof_opts.get("specialize_decode", False)),
                     generate_draft=generate_draft,
                     draft_keep_ratio=draft_keep_ratio,
                     draft_bypass_scope=draft_bypass_scope,
