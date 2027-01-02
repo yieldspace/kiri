@@ -2,6 +2,19 @@
 
 All notable changes to **KIRI** will be documented in this file.
 
+## [0.11.0] - 2027-01-02
+
+### Added
+
+- **C++23 Zero-Distillation Intra-Layer Structural Folding (`engine/src/kiri_intra_fold.cpp`, `kiri/intra_fold.py`, `Recipe`)**:
+  - Added `Recipe.absorb_rms_norms()`, `Recipe.fold_kv_heads(...)` (GQA KV-head clustering + Orthogonal Procrustes alignment + anchored ridge `o_proj` refit), `Recipe.fold_mlp_neurons(...)`, `Recipe.factorize_mlp_inputs(...)`, `Recipe.factorize_lm_head(...)`, and `Recipe.smooth_mlp_gauge(...)` implemented directly in C++23 (`libkiri_optimizer`).
+- **Self-Speculative Draft Generation (`kiri/speculative.py`, `--generate-draft`, `--share-kv-stride`, `--bypass-scope`)**:
+  - Zero-extra-byte `draft_decode` + batched `verify_step` Graph IR generation for lossless self-speculative decoding across CPU, Metal, CUDA, WASM, and WebGPU (`kiri-runtime>=0.5.0`), plus CLA cross-layer KV sharing and attention sub-block bypass passes in C++23 `engine/`.
+- **Upgraded Laya Typed-Decisions Recipe & Exporter (`examples/laya/recipe.py`, `examples/laya/export.py`)**:
+  - Expanded strictly-disjoint calibration to 60 diverse typed-decision cases, added 2D Output Fisher (`kl_gn`) mixed-rate Col-Trellis (`ih4`, `uint8_row`) + Sequential Asymmetric OBQ + 3-bit E8 embedding + Hidden-KD Frozen-Code Polish (`hero` profile: **804 MB FP16 → 146.7 MB, 5.5× smaller**, `23/23` `act_score` agreement, `mean_kl = 0.0135`), and switched export defaults to `preferred_backend="auto"` with canonical Graph IR v2.
+- **4K Context Defaults for Qwen3 (`examples/qwen3/export.py`)**:
+  - Upgraded Qwen3 export defaults to `max_seq_len=4096`, `prefill_chunk_size=64`, and `pipeline.max_tokens=3072`.
+
 ## [0.10.0] - 2027-01-02
 
 ### Breaking Changes

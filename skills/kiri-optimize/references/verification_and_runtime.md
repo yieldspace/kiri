@@ -68,11 +68,23 @@ kiri bench bundle_out --device auto --generate 64 --prompt 1,2,3,4
 Look for `total_cpu_fallback_ops` (should be `0` or minimal on GPU/Metal targets) and `total_arena_bytes` (confirm static arena fits comfortably within target RAM/VRAM).
 
 For `trellis_linear` (KIRI-Trellis `ih4`), native Graph IR parity (`< 1e-4f` vs CPU) and hardware acceleration are supported on:
-- **CPU / Rust / WASM**: NEON (`vfmaq_f32` FP32 path) / AVX2 / WASM-SIMD128 / scalar fallback, exposed in C11 (`kiri_cpu_trellis_*`), Python (`Session`), and Rust (`trellis_dequant_rows_f32`, `trellis_linear_f32`, `fwht_trellis_linear_f32`, `KiriSession`).
-- **Apple Metal**: `simdgroup_float8x8` Trellis GEMM (`M >= 16`).
-- **CUDA**: warp-level split-K Tensor Core MMA (`BM=16, BN=16, BK=16`, zero K-loop barriers, zero shared weight memory) for `M >= 16` (`(tile_n & 15) == 0`, `(group_size & 15) == 0`, `group_size >= 16`).
-- **Browser WebGPU**: Core WGSL `trellis_linear` compute shader (`codebook_mode='ih4'`, standard/FWHT + `uint8_row` scales; graphs with `gauss_inv`, `col_perm`, or CSR sparse outliers fall back cleanly to WASM).
-- **C++23 `SharedFwhtPass` & `GraphQuantizePass`**: `graph-quantize<mode=trellis_1p0..trellis_3p0>` encodes Col-Trellis natively in `libkiri_optimizer`, and `SharedFwhtPass` hoists `shared_fwht` across sibling `e8_linear` and `trellis_linear` ops sharing the same input tensor (automatically skips ops with CSR sparse outliers `sp_row_ptr` / `sp_vals`).
+- **CPU / Rust / WASM**: NEON (`vfmaq_f32` FP32 path) / AVX2 / WASM-SIMD128 / scalar fallback, exposed in C11 (`kiri_cpu_trellis_*`), Python (`Session`), and Rust (`trellis_dequant_rows_f32`, `trellis_linear_f32`, `fwht_trellis_linear_f32`, `KiriSession`), plus optional `KIRI_TRELLIS_INT8=1` activation quantization for single-row `ih4` projections on compatible CPUs.
+- **Apple Metal**: `simdgroup_float8x8` Trellis GEMM (`M >= 16`) with bit-width specialized kernels.
+- **CUDA**: coalesced packed code streams & warp-level split-K Tensor Core MMA (`BM=16, BN=16, BK=16`, zero K-loop barriers, zero shared weight memory) for `M >= 16` (`(tile_n & 15) == 0`, `(group_size & 15) == 0`, `group_size >= 16`), plus CUDA Graph capture-friendly same-dtype constants for loop-folded models.
+- **Browser WebGPU**: Core WGSL `trellis_linear` compute shader (`codebook_mode='ih4'`, standard/FWHT + `uint8_row` scales, automatic weight/buffer splitting at device binding limits; graphs with `gauss_inv`, `col_perm`, or unsupported embedded LRQ fall back cleanly to WASM).
+- **Compressed Zipf Embeddings (`zipf_embedding`)**: `ZipfMixedEmbedding` exports natively as two compressed `zipf_embedding` ops sharing `row_map` (hot/cold partitions fused at runtime) and is supported by `kiri opt` (`OpRegistry` + `graph-mixed-precision`).
+- **C++23 `SharedFwhtPass` & `GraphQuantizePass`**: `graph-quantize<mode=trellis_1p0..trellis_3p0>` encodes Col-Trellis natively in `libkiri_optimizer`, and `SharedFwhtPass` hoists `shared_fwht` (kept in FP32 for `trellis_linear` to prevent butterfly overflow) across sibling `e8_linear` and `trellis_linear` ops sharing the same input tensor (automatically skips ops with CSR sparse outliers `sp_row_ptr` / `sp_vals`).
+- **Lossless Self-Speculative Decoding across ALL 5 Backends (CPU, Metal, CUDA, WASM, WebGPU)**:
+  - `kiri opt --generate-draft` emits BOTH a batched `verify_step` (`+0 B` weights, full `[1, S, V]` logits, `S <= --verify-max-tokens`) and an optional `draft_decode_step` (`--draft-keep-ratio`, `--draft-bypass-scope`, `--draft-early-exit`, `--draft-keep-layers`, `--draft-kv-stride`, `--draft-lm-head-vocab`).
+  - **Unified API & Identical Algorithm**:
+    - Python (`CPU` / `Metal` / `CUDA`): `Session.kv_truncate(new_len)` & `Session.generate_speculative(...)` backed by C++20 `kiri_session_kv_truncate` & `kiri_session_generate_speculative`.
+    - Browser / JS (`WASM32+SIMD128` & `WebGPU` + Paged KV): `KiriWebSession` / `KiriBundleSession` `.kvTruncate(newLen)` & `.generateSpeculative(...)` (WASM delegates directly to native C++20 `kiri_session_generate_speculative` inside zero-import `kiri_runtime.wasm`; WebGPU executes the identical batched-verify + O(layers) KV rollback + adaptive EMA/cooldown + shortlist remap loop asynchronously on GPU).
+  - **Hardware-Accelerated Batched Verify (`M = 2..8`)**:
+    - **Apple Metal**: `kiri_w4_gemm_m8` (`BM=8, BN=16, BK=128` `simdgroup_float8x8` AMX, coalesced 64B loads; `M=5` in `~11.6–14.2 ms` on M4).
+    - **NVIDIA CUDA**: `kiri_cuda_w4_vector_gemv_mn` (coalesced `uint4` packed weight reuse across `M <= 8`; `M=5` in `1.99 ms` / `M=8` in `2.74 ms` = `0.34 ms/tok` on RTX 5090).
+    - **ARM64 CPU**: NEON `unpack_w4_tile` + `4×4`/`2×4`/`1×4` micro-kernels with zero-copy inline scale loading (`M=4` runs at lower ms/token than `M=1`).
+    - **WASM & WebGPU**: native WASM32+SIMD128 `kiri_session_generate_speculative` + WebGPU batched `verify_step` (`M=8` in `17.4 ms` = `2.18 ms/tok`, up to `83.1 tok/s` / `1.49×` on Apple M4 Chrome WebGPU).
+  - On small dense models (e.g. `Qwen3-0.6B`), zero-training layer skipping yields low neural draft acceptance ($\alpha < 0.25$), so pure Prompt/N-gram Lookup (`use_draft=False`, `+0 B`) or a trained/smaller-family draft model delivers the strongest lossless wall-clock speedups (`1.1×–1.6×` with `exact=True`). On larger models (7B–70B) or with calibrated/trained draft heads, hybrid N-gram + neural draft maximizes throughput across all domains.
 
 ---
 

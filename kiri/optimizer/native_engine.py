@@ -182,6 +182,53 @@ def _load_optimizer_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.C
             ],
             ctypes.c_int,
         ),
+        (
+            "kiri_opt_smooth_swiglu_gauge_f32",
+            [
+                vp, vp, i32, i32, ctypes.c_float, i32, ctypes.c_float, ctypes.c_float,
+                vp, p_f64, p_f64,
+            ],
+            i32,
+        ),
+        (
+            "kiri_opt_anchored_ridge_solve_f64",
+            [vp, vp, vp, i32, i32, f64, vp],
+            i32,
+        ),
+        (
+            "kiri_opt_fold_kv_heads_f32",
+            [
+                vp, vp, i32,
+                vp, vp, vp, vp, vp, vp, vp,
+                i32, i32, i32, i32, i32, i32,
+                ctypes.c_float, ctypes.c_float, i32,
+                vp, vp, vp, vp, vp, vp, vp,
+                vp, p_f64,
+            ],
+            i32,
+        ),
+        (
+            "kiri_opt_fold_mlp_neurons_f32",
+            [
+                vp, i32,
+                vp, vp, vp, vp, vp,
+                i32, i32, i32, i32,
+                i32, ctypes.c_float, i32, f64,
+                vp, vp, vp, vp, vp,
+                vp, vp,
+            ],
+            i32,
+        ),
+        (
+            "kiri_opt_factorize_joint_gated_mlp_f32",
+            [vp, vp, vp, i32, i32, i32, f64, vp, vp, vp],
+            i32,
+        ),
+        (
+            "kiri_opt_factorize_linear_gram_svd_f32",
+            [vp, vp, i32, i32, i32, f64, vp, vp],
+            i32,
+        ),
     )
     for fn_name, argtypes, restype in optional_sigs:
         fn = getattr(lib, fn_name, None)
@@ -840,6 +887,331 @@ def align_gated_mlp_native(
         return None
 
 
+def smooth_swiglu_gauge_native(
+    rms_in: Any,
+    w_down: Any,
+    *,
+    alpha: float = 0.5,
+    group_size: int = 64,
+    clamp_min: float = 0.125,
+    clamp_max: float = 8.0,
+) -> Tuple[Any, float, float]:
+    """Call C++23 `kiri_opt_smooth_swiglu_gauge_f32`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_smooth_swiglu_gauge_f32", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_smooth_swiglu_gauge_f32; rebuild engine/build.")
+    r = np.ascontiguousarray(rms_in, dtype=np.float32)
+    wd = np.ascontiguousarray(w_down, dtype=np.float32)
+    d_out, d_ff = int(wd.shape[0]), int(wd.shape[1])
+    out_s = np.empty(d_ff, dtype=np.float32)
+    sb = ctypes.c_double(1.0)
+    sa = ctypes.c_double(1.0)
+    rc = fn(
+        ctypes.c_void_p(r.ctypes.data),
+        ctypes.c_void_p(wd.ctypes.data),
+        d_out,
+        d_ff,
+        float(alpha),
+        int(group_size),
+        float(clamp_min),
+        float(clamp_max),
+        ctypes.c_void_p(out_s.ctypes.data),
+        ctypes.byref(sb),
+        ctypes.byref(sa),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_smooth_swiglu_gauge_f32 failed ({rc})")
+    return out_s, float(sb.value), float(sa.value)
+
+
+def anchored_ridge_solve_native(
+    xtx: Any,
+    ytx: Any,
+    w_init: Any,
+    *,
+    damp_rel: float = 1e-2,
+) -> Any:
+    """Call C++23 `kiri_opt_anchored_ridge_solve_f64`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_anchored_ridge_solve_f64", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_anchored_ridge_solve_f64; rebuild engine/build.")
+    h = np.ascontiguousarray(xtx, dtype=np.float64)
+    rhs = np.ascontiguousarray(ytx, dtype=np.float64)
+    w0 = np.ascontiguousarray(w_init, dtype=np.float64)
+    n_out, n_in = int(w0.shape[0]), int(w0.shape[1])
+    out_w = np.empty((n_out, n_in), dtype=np.float64)
+    rc = fn(
+        ctypes.c_void_p(h.ctypes.data),
+        ctypes.c_void_p(rhs.ctypes.data),
+        ctypes.c_void_p(w0.ctypes.data),
+        n_out,
+        n_in,
+        float(damp_rel),
+        ctypes.c_void_p(out_w.ctypes.data),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_anchored_ridge_solve_f64 failed ({rc})")
+    return out_w
+
+
+def fold_kv_heads_native(
+    k_act: Any,
+    v_act: Any,
+    w_q: Any,
+    b_q: Optional[Any],
+    w_k: Any,
+    b_k: Optional[Any],
+    w_v: Any,
+    b_v: Optional[Any],
+    w_o: Any,
+    *,
+    n_q: int,
+    n_kv: int,
+    keep_kv: int,
+    dh: int,
+    k_weight: float = 0.5,
+    v_weight: float = 0.5,
+    align_v_procrustes: bool = True,
+) -> Dict[str, Any]:
+    """Call C++23 `kiri_opt_fold_kv_heads_f32`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_fold_kv_heads_f32", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_fold_kv_heads_f32; rebuild engine/build.")
+    ka = np.ascontiguousarray(k_act, dtype=np.float32)
+    va = np.ascontiguousarray(v_act, dtype=np.float32)
+    T = int(ka.shape[0])
+    wq = np.ascontiguousarray(w_q, dtype=np.float32)
+    wk = np.ascontiguousarray(w_k, dtype=np.float32)
+    wv = np.ascontiguousarray(w_v, dtype=np.float32)
+    wo = np.ascontiguousarray(w_o, dtype=np.float32)
+    bq = np.ascontiguousarray(b_q, dtype=np.float32) if b_q is not None else None
+    bk = np.ascontiguousarray(b_k, dtype=np.float32) if b_k is not None else None
+    bv = np.ascontiguousarray(b_v, dtype=np.float32) if b_v is not None else None
+    d_in = int(wk.shape[1])
+    d_out = int(wo.shape[0])
+
+    out_wq = np.empty_like(wq)
+    out_bq = np.empty_like(bq) if bq is not None else None
+    out_wk = np.empty((int(keep_kv) * int(dh), d_in), dtype=np.float32)
+    out_bk = np.empty(int(keep_kv) * int(dh), dtype=np.float32) if bk is not None else None
+    out_wv = np.empty((int(keep_kv) * int(dh), d_in), dtype=np.float32)
+    out_bv = np.empty(int(keep_kv) * int(dh), dtype=np.float32) if bv is not None else None
+    out_wo = np.empty_like(wo)
+    out_clusters = np.empty(int(n_kv), dtype=np.int32)
+    mean_sim = ctypes.c_double(0.0)
+
+    rc = fn(
+        ctypes.c_void_p(ka.ctypes.data),
+        ctypes.c_void_p(va.ctypes.data),
+        T,
+        ctypes.c_void_p(wq.ctypes.data),
+        ctypes.c_void_p(bq.ctypes.data) if bq is not None else None,
+        ctypes.c_void_p(wk.ctypes.data),
+        ctypes.c_void_p(bk.ctypes.data) if bk is not None else None,
+        ctypes.c_void_p(wv.ctypes.data),
+        ctypes.c_void_p(bv.ctypes.data) if bv is not None else None,
+        ctypes.c_void_p(wo.ctypes.data),
+        int(n_q),
+        int(n_kv),
+        int(keep_kv),
+        int(dh),
+        d_in,
+        d_out,
+        float(k_weight),
+        float(v_weight),
+        1 if align_v_procrustes else 0,
+        ctypes.c_void_p(out_wq.ctypes.data),
+        ctypes.c_void_p(out_bq.ctypes.data) if out_bq is not None else None,
+        ctypes.c_void_p(out_wk.ctypes.data),
+        ctypes.c_void_p(out_bk.ctypes.data) if out_bk is not None else None,
+        ctypes.c_void_p(out_wv.ctypes.data),
+        ctypes.c_void_p(out_bv.ctypes.data) if out_bv is not None else None,
+        ctypes.c_void_p(out_wo.ctypes.data),
+        ctypes.c_void_p(out_clusters.ctypes.data),
+        ctypes.byref(mean_sim),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_fold_kv_heads_f32 failed ({rc})")
+    m_size = int(n_kv) // int(keep_kv)
+    clusters = [
+        [int(out_clusters[c * m_size + j]) for j in range(m_size)]
+        for c in range(int(keep_kv))
+    ]
+    return {
+        "w_q": out_wq,
+        "b_q": out_bq,
+        "w_k": out_wk,
+        "b_k": out_bk,
+        "w_v": out_wv,
+        "b_v": out_bv,
+        "w_o": out_wo,
+        "clusters": clusters,
+        "mean_pair_similarity": float(mean_sim.value),
+    }
+
+
+def fold_mlp_neurons_native(
+    act: Any,
+    w_gate: Any,
+    b_gate: Optional[Any],
+    w_up: Any,
+    b_up: Optional[Any],
+    w_down: Any,
+    *,
+    keep_k: int,
+    merge_similar: bool = True,
+    merge_min_cosine: float = 0.25,
+    refit_down_proj: bool = True,
+    damp_rel: float = 1e-2,
+) -> Dict[str, Any]:
+    """Call C++23 `kiri_opt_fold_mlp_neurons_f32`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_fold_mlp_neurons_f32", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_fold_mlp_neurons_f32; rebuild engine/build.")
+    a = np.ascontiguousarray(act, dtype=np.float32)
+    wg = np.ascontiguousarray(w_gate, dtype=np.float32)
+    wu = np.ascontiguousarray(w_up, dtype=np.float32)
+    wd = np.ascontiguousarray(w_down, dtype=np.float32)
+    bg = np.ascontiguousarray(b_gate, dtype=np.float32) if b_gate is not None else None
+    bu = np.ascontiguousarray(b_up, dtype=np.float32) if b_up is not None else None
+    T = int(a.shape[0])
+    d_ff, d_in = int(wg.shape[0]), int(wg.shape[1])
+    d_out = int(wd.shape[0])
+    kk = int(keep_k)
+
+    out_wg = np.empty((kk, d_in), dtype=np.float32)
+    out_bg = np.empty(kk, dtype=np.float32) if bg is not None else None
+    out_wu = np.empty((kk, d_in), dtype=np.float32)
+    out_bu = np.empty(kk, dtype=np.float32) if bu is not None else None
+    out_wd = np.empty((d_out, kk), dtype=np.float32)
+    out_keep = np.empty(kk, dtype=np.int32)
+    out_merged = ctypes.c_int32(0)
+
+    rc = fn(
+        ctypes.c_void_p(a.ctypes.data),
+        T,
+        ctypes.c_void_p(wg.ctypes.data),
+        ctypes.c_void_p(bg.ctypes.data) if bg is not None else None,
+        ctypes.c_void_p(wu.ctypes.data),
+        ctypes.c_void_p(bu.ctypes.data) if bu is not None else None,
+        ctypes.c_void_p(wd.ctypes.data),
+        d_in,
+        d_ff,
+        d_out,
+        kk,
+        1 if merge_similar else 0,
+        float(merge_min_cosine),
+        1 if refit_down_proj else 0,
+        float(damp_rel),
+        ctypes.c_void_p(out_wg.ctypes.data),
+        ctypes.c_void_p(out_bg.ctypes.data) if out_bg is not None else None,
+        ctypes.c_void_p(out_wu.ctypes.data),
+        ctypes.c_void_p(out_bu.ctypes.data) if out_bu is not None else None,
+        ctypes.c_void_p(out_wd.ctypes.data),
+        ctypes.c_void_p(out_keep.ctypes.data),
+        ctypes.byref(out_merged),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_fold_mlp_neurons_f32 failed ({rc})")
+    return {
+        "w_gate": out_wg,
+        "b_gate": out_bg,
+        "w_up": out_wu,
+        "b_up": out_bu,
+        "w_down": out_wd,
+        "keep_idx": out_keep,
+        "merged_count": int(out_merged.value),
+    }
+
+
+def factorize_joint_gated_mlp_native(
+    w_gate: Any,
+    w_up: Any,
+    gram_in: Any,
+    *,
+    rank: int,
+    damp_rel: float = 1e-2,
+) -> Tuple[Any, Any, Any]:
+    """Call C++23 `kiri_opt_factorize_joint_gated_mlp_f32`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_factorize_joint_gated_mlp_f32", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_factorize_joint_gated_mlp_f32; rebuild engine/build.")
+    wg = np.ascontiguousarray(w_gate, dtype=np.float32)
+    wu = np.ascontiguousarray(w_up, dtype=np.float32)
+    g = np.ascontiguousarray(gram_in, dtype=np.float64)
+    d_ff, d_in = int(wg.shape[0]), int(wg.shape[1])
+    r = int(rank)
+
+    out_v = np.empty((r, d_in), dtype=np.float32)
+    out_ug = np.empty((d_ff, r), dtype=np.float32)
+    out_uu = np.empty((d_ff, r), dtype=np.float32)
+    rc = fn(
+        ctypes.c_void_p(wg.ctypes.data),
+        ctypes.c_void_p(wu.ctypes.data),
+        ctypes.c_void_p(g.ctypes.data),
+        d_ff,
+        d_in,
+        r,
+        float(damp_rel),
+        ctypes.c_void_p(out_v.ctypes.data),
+        ctypes.c_void_p(out_ug.ctypes.data),
+        ctypes.c_void_p(out_uu.ctypes.data),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_factorize_joint_gated_mlp_f32 failed ({rc})")
+    return out_v, out_ug, out_uu
+
+
+def factorize_linear_gram_svd_native(
+    weight: Any,
+    gram_in: Optional[Any],
+    *,
+    rank: int,
+    damp_rel: float = 1e-2,
+) -> Tuple[Any, Any]:
+    """Call C++23 `kiri_opt_factorize_linear_gram_svd_f32`."""
+    import numpy as np
+
+    lib = _load_optimizer_lib()
+    fn = getattr(lib, "kiri_opt_factorize_linear_gram_svd_f32", None)
+    if fn is None:
+        raise RuntimeError("libkiri_optimizer is missing kiri_opt_factorize_linear_gram_svd_f32; rebuild engine/build.")
+    w = np.ascontiguousarray(weight, dtype=np.float32)
+    g = np.ascontiguousarray(gram_in, dtype=np.float64) if gram_in is not None else None
+    d_out, d_in = int(w.shape[0]), int(w.shape[1])
+    r = int(rank)
+    out_v = np.empty((r, d_in), dtype=np.float32)
+    out_u = np.empty((d_out, r), dtype=np.float32)
+    rc = fn(
+        ctypes.c_void_p(w.ctypes.data),
+        ctypes.c_void_p(g.ctypes.data) if g is not None else None,
+        d_out,
+        d_in,
+        r,
+        float(damp_rel),
+        ctypes.c_void_p(out_v.ctypes.data),
+        ctypes.c_void_p(out_u.ctypes.data),
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_opt_factorize_linear_gram_svd_f32 failed ({rc})")
+    return out_v, out_u
+
+
 def export_optimized_bundle(
     functions: Mapping[str, Mapping[str, Any]],
     out_dir: Union[str, Path],
@@ -878,5 +1250,11 @@ __all__ = [
     "solve_rd",
     "hungarian_max_assign_native",
     "align_gated_mlp_native",
+    "smooth_swiglu_gauge_native",
+    "anchored_ridge_solve_native",
+    "fold_kv_heads_native",
+    "fold_mlp_neurons_native",
+    "factorize_joint_gated_mlp_native",
+    "factorize_linear_gram_svd_native",
     "export_optimized_bundle",
 ]

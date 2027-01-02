@@ -65,6 +65,17 @@ void print_help() {
         << "  --keep-conv-channels <ratio>      Fraction of Conv1d hidden channels to keep (e.g. 0.75)\n"
         << "  --drop-redundant-blocks <thresh>  Drop residual blocks with relative output change <= threshold\n"
         << "  --keep-block-ratio <ratio>        Fraction of residual blocks to keep (e.g. 0.8)\n"
+        << "  --bypass-scope <scope>            Residual bypass scope: all | attn | mlp (default: all)\n"
+        << "  --share-kv-stride <K>             Cross-Layer KV sharing stride across attention layers (e.g. 2)\n"
+        << "  --lm-head-rank <R>                Low-rank SVD bottleneck rank for large-vocab lm_head\n"
+        << "  --generate-draft                  Emit zero-extra-byte self-speculative draft function in bundle\n"
+        << "  --draft-keep-ratio <ratio>        Fraction of residual sub-blocks kept in draft (default: 0.5)\n"
+        << "  --draft-bypass-scope <scope>      Draft bypass scope: all | attn | mlp (default: all)\n"
+        << "  --draft-kv-stride <K>             Cross-Layer KV sharing stride inside draft (default: 1)\n"
+        << "  --draft-lm-head-vocab <V>         Shortlist lm_head vocab size for draft (e.g. 8192)\n"
+        << "  --draft-early-exit <N>            Keep only first N layers in draft (Early-Exit / LayerSkip)\n"
+        << "  --draft-keep-layers <indices>     Comma-separated calibrated layer indices to keep in draft\n"
+        << "  --verify-max-tokens <M>           Max batched verify tokens per step (default: 8)\n"
         << "  --no-constant-folding             Disable folding constant channels when --calibration-data is given\n\n"
         << "Advanced / Debug:\n"
         << "  --passes <dsl>             Custom pass pipeline DSL, e.g. fixpoint(dce,cse),arena-plan\n"
@@ -143,6 +154,17 @@ int main(int argc, char** argv) {
     std::string conv1d_budget;
     std::string block_bypass_ratio;
     std::string keep_blocks_ratio;
+    std::string bypass_scope;
+    std::string share_kv_stride;
+    std::string lm_head_rank;
+    bool generate_draft = false;
+    std::string draft_keep_ratio;
+    std::string draft_bypass_scope;
+    std::string draft_kv_stride;
+    std::string draft_lm_head_vocab;
+    std::string draft_early_exit;
+    std::string draft_keep_layers;
+    std::string verify_max_tokens;
     std::string size_budget_str;
     std::string latency_budget_str;
     std::string entropy_weight;
@@ -223,6 +245,28 @@ int main(int argc, char** argv) {
             block_bypass_ratio = argv[++i];
         } else if (arg == "--keep-block-ratio" && i + 1 < argc) {
             keep_blocks_ratio = argv[++i];
+        } else if (arg == "--bypass-scope" && i + 1 < argc) {
+            bypass_scope = argv[++i];
+        } else if (arg == "--share-kv-stride" && i + 1 < argc) {
+            share_kv_stride = argv[++i];
+        } else if (arg == "--lm-head-rank" && i + 1 < argc) {
+            lm_head_rank = argv[++i];
+        } else if (arg == "--generate-draft") {
+            generate_draft = true;
+        } else if (arg == "--draft-keep-ratio" && i + 1 < argc) {
+            draft_keep_ratio = argv[++i];
+        } else if (arg == "--draft-bypass-scope" && i + 1 < argc) {
+            draft_bypass_scope = argv[++i];
+        } else if (arg == "--draft-kv-stride" && i + 1 < argc) {
+            draft_kv_stride = argv[++i];
+        } else if (arg == "--draft-lm-head-vocab" && i + 1 < argc) {
+            draft_lm_head_vocab = argv[++i];
+        } else if (arg == "--draft-early-exit" && i + 1 < argc) {
+            draft_early_exit = argv[++i];
+        } else if (arg == "--draft-keep-layers" && i + 1 < argc) {
+            draft_keep_layers = argv[++i];
+        } else if (arg == "--verify-max-tokens" && i + 1 < argc) {
+            verify_max_tokens = argv[++i];
         } else if (arg == "--fold-loops") {
             fold_loops = true;
         } else if (arg == "--loop-min-similarity" && i + 1 < argc) {
@@ -343,8 +387,20 @@ int main(int argc, char** argv) {
             if (!bopts.empty()) bopts += ";";
             bopts += "keep_ratio=" + keep_blocks_ratio;
         }
+        if (!bypass_scope.empty()) {
+            if (!bopts.empty()) bopts += ";";
+            bopts += "scope=" + bypass_scope;
+        }
         if (!protect_globs.empty()) bopts += ";protect=" + protect_globs;
         prefix_dsl += "graph-block-bypass<" + bopts + ">,";
+    }
+    if (!share_kv_stride.empty()) {
+        prefix_dsl += "graph-kv-share<stride=" + share_kv_stride + ">,dce,";
+    }
+    if (!lm_head_rank.empty()) {
+        std::string hopts = "rank=" + lm_head_rank;
+        if (!protect_globs.empty()) hopts += ";protect=" + protect_globs;
+        prefix_dsl += "graph-lm-head-opt<" + hopts + ">,";
     }
     if (pgo_path && !no_const_fold) prefix_dsl += "graph-const-fold,";
     if (fold_loops || !loop_min_similarity.empty() || !loop_cluster_size.empty() || !loop_max_distance.empty()) {
@@ -421,6 +477,19 @@ int main(int argc, char** argv) {
         prefix_dsl += "graph-mixed-precision<" + mopts + ">,";
     }
     if (!prefix_dsl.empty()) pipeline_dsl = prefix_dsl + pipeline_dsl;
+    if (generate_draft || !draft_keep_ratio.empty() || !draft_lm_head_vocab.empty() ||
+        !draft_early_exit.empty() || !draft_keep_layers.empty()) {
+        std::string dopts;
+        dopts += "keep_ratio=" + (draft_keep_ratio.empty() ? std::string("0.5") : draft_keep_ratio);
+        if (!draft_bypass_scope.empty()) dopts += ";scope=" + draft_bypass_scope;
+        if (!draft_kv_stride.empty()) dopts += ";kv_share_stride=" + draft_kv_stride;
+        if (!draft_lm_head_vocab.empty()) dopts += ";lm_head_vocab=" + draft_lm_head_vocab;
+        if (!draft_early_exit.empty()) dopts += ";early_exit_layers=" + draft_early_exit;
+        if (!draft_keep_layers.empty()) dopts += ";keep_layers=" + draft_keep_layers;
+        if (!verify_max_tokens.empty()) dopts += ";max_verify_tokens=" + verify_max_tokens;
+        if (!protect_globs.empty()) dopts += ";protect=" + protect_globs;
+        pipeline_dsl += ",graph-gen-draft<" + dopts + ">";
+    }
 
     if (!target_json_path.empty()) {
         std::ifstream ifs(target_json_path);

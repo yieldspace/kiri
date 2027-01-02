@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kiri-opt"
-version = "0.10.0"
+version = "0.11.0"
 description = "KIRI: PyTorch model compression, quantization, and Graph IR optimizing compiler for kiri-runtime"
 readme = "README.md"
 license = "Apache-2.0"
@@ -27,7 +27,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "kiri-runtime[torch]>=0.4.0",
+    "kiri-runtime[torch]>=0.5.0",
     "torch>=2.2",
     "numpy>=1.24",
     "scipy>=1.10",

@@ -221,6 +221,17 @@ def _opt_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "keep_conv_channels": args.keep_conv_channels,
         "drop_redundant_blocks": args.drop_redundant_blocks,
         "keep_block_ratio": args.keep_block_ratio,
+        "bypass_scope": args.bypass_scope,
+        "share_kv_stride": args.share_kv_stride,
+        "lm_head_rank": args.lm_head_rank,
+        "generate_draft": args.generate_draft,
+        "draft_keep_ratio": args.draft_keep_ratio,
+        "draft_bypass_scope": args.draft_bypass_scope,
+        "draft_kv_stride": args.draft_kv_stride,
+        "draft_lm_head_vocab": args.draft_lm_head_vocab,
+        "draft_early_exit": args.draft_early_exit,
+        "draft_keep_layers": args.draft_keep_layers,
+        "verify_max_tokens": args.verify_max_tokens,
         "threads": args.threads,
     }
 
@@ -392,6 +403,17 @@ def _add_opt_flags(p: argparse.ArgumentParser) -> None:
     g_str.add_argument("--keep-conv-channels", type=float, default=None, metavar="RATIO", help="Fraction of Conv1d hidden channels to keep (e.g. 0.75)")
     g_str.add_argument("--drop-redundant-blocks", type=float, default=None, metavar="THRESH", help="Drop residual blocks whose relative output change is <= threshold")
     g_str.add_argument("--keep-block-ratio", type=float, default=None, metavar="RATIO", help="Fraction of residual blocks to keep (e.g. 0.8)")
+    g_str.add_argument("--bypass-scope", choices=("all", "attn", "mlp"), default=None, help="Residual bypass scope: all, attn (attention only), or mlp (MLP only)")
+    g_str.add_argument("--share-kv-stride", type=int, default=None, metavar="K", help="Cross-Layer KV sharing stride across attention layers (e.g. 2)")
+    g_str.add_argument("--lm-head-rank", type=int, default=None, metavar="RANK", help="Low-rank SVD bottleneck rank for large-vocab lm_head")
+    g_str.add_argument("--generate-draft", action="store_true", help="Generate zero-extra-byte self-speculative draft function in the same bundle")
+    g_str.add_argument("--draft-keep-ratio", type=float, default=None, metavar="RATIO", help="Fraction of residual sub-blocks kept in generated draft (default: 0.5)")
+    g_str.add_argument("--draft-bypass-scope", choices=("all", "attn", "mlp"), default=None, help="Residual bypass scope for generated draft (default: all)")
+    g_str.add_argument("--draft-kv-stride", type=int, default=None, metavar="K", help="Cross-Layer KV sharing stride inside generated draft (default: 1)")
+    g_str.add_argument("--draft-lm-head-vocab", type=int, default=None, metavar="V", help="Shortlist lm_head vocab size for draft (e.g. 8192)")
+    g_str.add_argument("--draft-early-exit", type=int, default=None, metavar="N", help="Keep only first N layers in draft (Early-Exit / LayerSkip)")
+    g_str.add_argument("--draft-keep-layers", default=None, metavar="INDICES", help="Comma-separated calibrated layer indices to keep in draft")
+    g_str.add_argument("--verify-max-tokens", type=int, default=None, metavar="M", help="Max batched verify tokens per step (default: 8)")
     g_str.add_argument("--no-constant-folding", action="store_true", help="Disable folding constant activation channels when --calibration-data is given")
 
     g_dbg = p.add_argument_group("Debug & Output")

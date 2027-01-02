@@ -1,5 +1,6 @@
 #include "kiri_optimizer.h"
 
+#include "kiri_intra_fold.hpp"
 #include "kiri_loop_align.hpp"
 #include "kiri_orchestrator.hpp"
 #include "kiri_pgo.hpp"
@@ -582,6 +583,156 @@ int kiri_opt_align_gated_mlp_f32(
     if (out_w_cos_before) *out_w_cos_before = r.w_cos_before;
     if (out_w_cos_after) *out_w_cos_after = r.w_cos_after;
     return 0;
+}
+
+int kiri_opt_smooth_swiglu_gauge_f32(
+    const float* rms_in,
+    const float* w_down,
+    int d_out,
+    int d_ff,
+    float alpha,
+    int group_size,
+    float clamp_min,
+    float clamp_max,
+    float* out_scales,
+    double* out_spike_before,
+    double* out_spike_after
+) {
+    if (!rms_in || !w_down || !out_scales || d_out <= 0 || d_ff <= 0) return -1;
+    auto r = kiri::compiler::smooth_swiglu_gauge_f32(
+        rms_in, w_down, d_out, d_ff, alpha, group_size, clamp_min, clamp_max
+    );
+    if (static_cast<int>(r.scales.size()) != d_ff) return -2;
+    std::memcpy(out_scales, r.scales.data(), static_cast<size_t>(d_ff) * sizeof(float));
+    if (out_spike_before) *out_spike_before = r.spike_ratio_before;
+    if (out_spike_after) *out_spike_after = r.spike_ratio_after;
+    return 0;
+}
+
+int kiri_opt_anchored_ridge_solve_f64(
+    const double* xtx,
+    const double* ytx,
+    const double* w_init,
+    int n_out,
+    int n_in,
+    double damp_rel,
+    double* out_w
+) {
+    if (!xtx || !ytx || !w_init || !out_w || n_out <= 0 || n_in <= 0) return -1;
+    return kiri::compiler::anchored_ridge_solve_f64(xtx, ytx, w_init, n_out, n_in, damp_rel, out_w) ? 0 : -2;
+}
+
+int kiri_opt_fold_kv_heads_f32(
+    const float* k_act,
+    const float* v_act,
+    int T,
+    const float* w_q,
+    const float* b_q,
+    const float* w_k,
+    const float* b_k,
+    const float* w_v,
+    const float* b_v,
+    const float* w_o,
+    int n_q,
+    int n_kv,
+    int keep_kv,
+    int dh,
+    int d_in,
+    int d_out,
+    float k_weight,
+    float v_weight,
+    int align_v_procrustes,
+    float* out_w_q,
+    float* out_b_q,
+    float* out_w_k,
+    float* out_b_k,
+    float* out_w_v,
+    float* out_b_v,
+    float* out_w_o,
+    int32_t* out_clusters,
+    double* out_mean_sim
+) {
+    if (!k_act || !v_act || !w_q || !w_k || !w_v || !w_o || !out_w_q || !out_w_k || !out_w_v || !out_w_o) return -1;
+    auto r = kiri::compiler::fold_kv_heads_f32(
+        k_act, v_act, T, w_q, b_q, w_k, b_k, w_v, b_v, w_o,
+        n_q, n_kv, keep_kv, dh, d_in, d_out, k_weight, v_weight, align_v_procrustes != 0,
+        out_w_q, out_b_q, out_w_k, out_b_k, out_w_v, out_b_v, out_w_o
+    );
+    if (static_cast<int>(r.clusters.size()) != n_kv) return -2;
+    if (out_clusters) std::memcpy(out_clusters, r.clusters.data(), static_cast<size_t>(n_kv) * sizeof(int32_t));
+    if (out_mean_sim) *out_mean_sim = r.mean_pair_similarity;
+    return 0;
+}
+
+int kiri_opt_fold_mlp_neurons_f32(
+    const float* act,
+    int T,
+    const float* w_gate,
+    const float* b_gate,
+    const float* w_up,
+    const float* b_up,
+    const float* w_down,
+    int d_in,
+    int d_ff,
+    int d_out,
+    int keep_k,
+    int merge_similar,
+    float merge_min_cosine,
+    int refit_down_proj,
+    double damp_rel,
+    float* out_w_gate,
+    float* out_b_gate,
+    float* out_w_up,
+    float* out_b_up,
+    float* out_w_down,
+    int32_t* out_keep_idx,
+    int32_t* out_merged_count
+) {
+    if (!act || !w_gate || !w_up || !w_down || !out_w_gate || !out_w_up || !out_w_down) return -1;
+    auto r = kiri::compiler::fold_mlp_neurons_f32(
+        act, T, w_gate, b_gate, w_up, b_up, w_down,
+        d_in, d_ff, d_out, keep_k,
+        merge_similar != 0, merge_min_cosine, refit_down_proj != 0, damp_rel,
+        out_w_gate, out_b_gate, out_w_up, out_b_up, out_w_down
+    );
+    if (static_cast<int>(r.keep_idx.size()) != keep_k) return -2;
+    if (out_keep_idx) std::memcpy(out_keep_idx, r.keep_idx.data(), static_cast<size_t>(keep_k) * sizeof(int32_t));
+    if (out_merged_count) *out_merged_count = r.merged_count;
+    return 0;
+}
+
+int kiri_opt_factorize_joint_gated_mlp_f32(
+    const float* w_gate,
+    const float* w_up,
+    const double* gram_in,
+    int d_ff,
+    int d_in,
+    int rank,
+    double damp_rel,
+    float* out_v,
+    float* out_u_gate,
+    float* out_u_up
+) {
+    if (!w_gate || !w_up || !gram_in || !out_v || !out_u_gate || !out_u_up) return -1;
+    return kiri::compiler::factorize_joint_gated_mlp_f32(
+        w_gate, w_up, gram_in, d_ff, d_in, rank, damp_rel, out_v, out_u_gate, out_u_up
+    ) ? 0 : -2;
+}
+
+int kiri_opt_factorize_linear_gram_svd_f32(
+    const float* weight,
+    const double* gram_in,
+    int d_out,
+    int d_in,
+    int rank,
+    double damp_rel,
+    float* out_v,
+    float* out_u
+) {
+    if (!weight || !out_v || !out_u || d_out <= 0 || d_in <= 0 || rank <= 0) return -1;
+    return kiri::compiler::factorize_linear_gram_svd_f32(
+        weight, gram_in, d_out, d_in, rank, damp_rel, out_v, out_u
+    ) ? 0 : -2;
 }
 
 int kiri_opt_load_pgo_file(

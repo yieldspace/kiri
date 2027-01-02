@@ -510,6 +510,18 @@ public:
             TensorNode rot_tn = *in_tn;
             rot_tn.name = in_tn->name + "_fwht_" + std::to_string(count++);
             rot_tn.arena_offset = -1;
+            bool has_trellis = false;
+            for (OpId oid : oids) {
+                const OpNode* op = fn.get_op(oid);
+                if (op && op->op == "trellis_linear") {
+                    has_trellis = true;
+                    break;
+                }
+            }
+            if (has_trellis && rot_tn.dtype != KIRI_DTYPE_F32) {
+                rot_tn.dtype = KIRI_DTYPE_F32;
+                rot_tn.recompute_bytes();
+            }
             TensorId rot_tid = fn.add_tensor(std::move(rot_tn));
 
             std::string key_str = std::to_string(gk.in_tid) + "|" + std::to_string(gk.bs) + "|" + gk.hash;
@@ -564,6 +576,24 @@ public:
             if (git == norm->weights.end()) continue;
             const WeightTensor* g = ctx.weights->find(git->second);
             if (!g || !is_floating_dtype(g->dtype)) continue;
+
+            // Fast lossless path: if gamma is identically ~1.0 (e.g. after pre-quantization
+            // RMSNorm absorption), strip the redundant gamma weight regardless of consumer op type!
+            if (auto gf_chk = g->to_f64(); gf_chk && !gf_chk->empty()) {
+                bool all_ones = true;
+                for (double v : *gf_chk) {
+                    if (std::abs(v - 1.0) > 1e-6) { all_ones = false; break; }
+                }
+                if (all_ones) {
+                    norm->weights.erase(git->first);
+                    changed = true;
+                    ctx.remarks.push_back(PassRemark{
+                        RemarkKind::Applied, "fuse-norm-linear", fn.name, norm_id, "rms_norm",
+                        "stripped unit rms_norm gamma weight (lossless)", 0.0, 0
+                    });
+                    continue;
+                }
+            }
 
             auto cit = du.consumers.find(mid);
             if (cit == du.consumers.end() || cit->second.empty()) continue;
@@ -764,33 +794,120 @@ public:
         const auto rules = quant_detail::parse_quant_rules(ctx.get_opt("rules", ""));
         const auto& du = ctx.am.get<DefUseAnalysis>(fn, ctx.weights, ctx.tti, ctx.workload);
 
-        // Group eligible sibling dense linears by (input_tid, input_dtype, output_dtype, weight_dtype, quant_rule)
+        // Group eligible sibling dense & quantized linears by shared input + compatible schema
+        auto is_hfuse_op = [](std::string_view op_name) {
+            return op_name == "linear" || op_name == "w4_linear" || op_name == "w8_linear" ||
+                   op_name == "e8_linear" || op_name == "trellis_linear";
+        };
+        auto primary_weight_slot = [](std::string_view op_name) -> std::string_view {
+            if (op_name == "linear") return "weight";
+            if (op_name == "w4_linear" || op_name == "w8_linear") return "qweight";
+            return "codes";
+        };
+
         std::map<std::string, std::vector<OpId>> groups;
         for (OpId oid : fn.op_order) {
             const OpNode* op = fn.get_op(oid);
-            if (!op || !op->alive || op->op != "linear" || op->inputs.size() != 1 || op->outputs.size() != 1) continue;
+            if (!op || !op->alive || !is_hfuse_op(op->op) || op->inputs.size() != 1 || op->outputs.size() != 1) continue;
             if (has_fused_act(*op) || has_fused_residual(*op)) continue;
-            auto wit = op->weights.find("weight");
+            std::string wslot(primary_weight_slot(op->op));
+            auto wit = op->weights.find(wslot);
             if (wit == op->weights.end()) continue;
             if (quant_detail::is_protected(wit->second, protect)) continue;
             const WeightTensor* w = ctx.weights->find(wit->second);
-            if (!w || w->shape.size() != 2 || !is_floating_dtype(w->dtype)) continue;
+            if (!w) continue;
             const TensorNode* in_tn = fn.get_tensor(op->inputs[0]);
             const TensorNode* out_tn = fn.get_tensor(op->outputs[0]);
-            if (!in_tn || !out_tn || out_tn->shape.empty()) continue;
+            if (!in_tn || !out_tn || out_tn->shape.empty() || in_tn->shape.empty()) continue;
 
-            std::string rule_sig = "default";
-            if (!rules.empty()) {
-                if (const auto* r = quant_detail::match_quant_rule(wit->second, rules)) {
-                    rule_sig = std::string(quant_detail::quant_mode_name(r->mode)) + ":" + std::to_string(r->lrq_rank);
+            std::string extra_sig;
+            if (op->op == "linear") {
+                if (w->shape.size() != 2 || !is_floating_dtype(w->dtype)) continue;
+                std::string rule_sig = "default";
+                if (!rules.empty()) {
+                    if (const auto* r = quant_detail::match_quant_rule(wit->second, rules)) {
+                        rule_sig = std::string(quant_detail::quant_mode_name(r->mode)) + ":" + std::to_string(r->lrq_rank);
+                    }
                 }
+                extra_sig = "dense|" + std::to_string(static_cast<int>(w->dtype)) + "|" + rule_sig;
+            } else if (op->op == "w4_linear" || op->op == "w8_linear") {
+                if (w->shape.size() != 2) continue;
+                auto sit = op->weights.find("scales");
+                if (sit == op->weights.end()) continue;
+                const WeightTensor* sw = ctx.weights->find(sit->second);
+                if (!sw || sw->shape.size() != 2 || sw->shape[0] != out_tn->shape.back()) continue;
+                bool has_zp = op->weights.contains("zero_points");
+                int zp_dt = has_zp && ctx.weights->find(op->weights.at("zero_points"))
+                                ? static_cast<int>(ctx.weights->find(op->weights.at("zero_points"))->dtype)
+                                : -1;
+                extra_sig = "wq|" + std::to_string(static_cast<int>(w->dtype)) + "|" +
+                            std::to_string(w->shape[1]) + "|" +
+                            std::to_string(static_cast<int>(sw->dtype)) + "|" +
+                            std::to_string(sw->shape[1]) + "|" +
+                            std::to_string(op->attrs.get_int("group_size", 128)) + "|" +
+                            std::to_string(op->attrs.get_bool("symmetric", true) ? 1 : 0) + "|" +
+                            std::to_string(zp_dt);
+            } else if (op->op == "e8_linear") {
+                if (op->weights.contains("lrq_u") || op->weights.contains("lrq_v")) continue;
+                auto sit = op->weights.find("scales");
+                if (sit == op->weights.end()) continue;
+                const WeightTensor* sw = ctx.weights->find(sit->second);
+                if (!sw || w->shape.empty() || w->shape[0] != out_tn->shape.back()) continue;
+                std::string fw_h = "none";
+                if (auto fit = op->weights.find("fwht_signs"); fit != op->weights.end()) {
+                    const WeightTensor* fw = ctx.weights->find(fit->second);
+                    if (!fw) continue;
+                    fw_h = fw->content_hash_hex();
+                }
+                int sr_dt = op->weights.contains("scale_row") && ctx.weights->find(op->weights.at("scale_row"))
+                                ? static_cast<int>(ctx.weights->find(op->weights.at("scale_row"))->dtype)
+                                : -1;
+                extra_sig = "e8|" + std::to_string(static_cast<int>(w->dtype)) + "|" +
+                            std::to_string(static_cast<int>(sw->dtype)) + "|" +
+                            std::to_string(sr_dt) + "|" +
+                            std::to_string(op->attrs.get_int("bits", 0)) + "|" +
+                            std::to_string(op->attrs.get_int("group_blocks", 0)) + "|" +
+                            std::to_string(op->attrs.get_bool("pre_rotated", false) ? 1 : 0) + "|" +
+                            std::to_string(op->attrs.get_int("fwht_block_size", 0)) + "|" + fw_h;
+            } else if (op->op == "trellis_linear") {
+                if (op->weights.contains("lrq_u") || op->weights.contains("lrq_v") ||
+                    op->weights.contains("col_perm") || op->weights.contains("gauss_inv") ||
+                    op->weights.contains("sp_row_ptr") || op->weights.contains("sp_vals")) continue;
+                int64_t tile_n = op->attrs.get_int("tile_n", 256);
+                int64_t N_out = out_tn->shape.back();
+                if (tile_n <= 0 || N_out <= 0 || (N_out % tile_n) != 0) continue;
+                if (w->dtype != KIRI_DTYPE_U8 || w->shape.size() != 1 || w->data.size() < 4) continue;
+                auto sit = op->weights.find("scales");
+                if (sit == op->weights.end()) continue;
+                const WeightTensor* sw = ctx.weights->find(sit->second);
+                if (!sw || sw->shape.size() != 2 || sw->shape[0] != N_out) continue;
+                std::string fw_h = "none";
+                if (auto fit = op->weights.find("fwht_signs"); fit != op->weights.end()) {
+                    const WeightTensor* fw = ctx.weights->find(fit->second);
+                    if (!fw) continue;
+                    fw_h = fw->content_hash_hex();
+                }
+                int sr_dt = op->weights.contains("scale_row") && ctx.weights->find(op->weights.at("scale_row"))
+                                ? static_cast<int>(ctx.weights->find(op->weights.at("scale_row"))->dtype)
+                                : -1;
+                extra_sig = "trellis|" + std::to_string(static_cast<int>(sw->dtype)) + "|" +
+                            std::to_string(sr_dt) + "|" +
+                            std::to_string(op->attrs.get_int("L", 12)) + "|" +
+                            std::to_string(op->attrs.get_int("V", 2)) + "|" +
+                            std::to_string(op->attrs.get_int("k_bits", 4)) + "|" +
+                            std::to_string(tile_n) + "|" +
+                            std::to_string(op->attrs.get_int("group_size", 64)) + "|" +
+                            op->attrs.get_string("codebook_mode", "ih4") + "|" +
+                            std::to_string(op->attrs.get_int("trellis_seed", 0)) + "|" +
+                            std::to_string(op->attrs.get_bool("pre_rotated", false) ? 1 : 0) + "|" +
+                            std::to_string(op->attrs.get_int("fwht_block_size", 0)) + "|" + fw_h;
             }
 
-            std::string key = std::to_string(op->inputs[0]) + "|" +
+            std::string key = op->op + "|" +
+                              std::to_string(op->inputs[0]) + "|" +
                               std::to_string(static_cast<int>(in_tn->dtype)) + "|" +
                               std::to_string(static_cast<int>(out_tn->dtype)) + "|" +
-                              std::to_string(static_cast<int>(w->dtype)) + "|" +
-                              rule_sig;
+                              extra_sig;
             groups[key].push_back(oid);
         }
 
@@ -838,66 +955,92 @@ public:
             });
 
             const OpNode* first = fn.get_op(oids.front());
+            const std::string op_kind = first->op;
+            const std::string wslot(primary_weight_slot(op_kind));
             TensorId shared_in = first->inputs[0];
             const TensorNode* in_tn = fn.get_tensor(shared_in);
             const TensorNode* first_out = fn.get_tensor(first->outputs[0]);
-            const WeightTensor* first_w = ctx.weights->find(first->weights.at("weight"));
-            const int64_t K = first_w->shape[1];
-            const KiriDType w_dt = first_w->dtype;
+            const WeightTensor* first_w = ctx.weights->find(first->weights.at(wslot));
+
+            // Helper: bit-exact axis-0 raw byte concatenation for tensors with identical trailing dims
+            auto concat_axis0 = [&](const std::string& slot, bool allow_zero_fill, KiriDType fill_dt) -> std::optional<WeightTensor> {
+                std::vector<const WeightTensor*> parts;
+                parts.reserve(oids.size());
+                const WeightTensor* proto = nullptr;
+                for (OpId oid : oids) {
+                    const OpNode* op = fn.get_op(oid);
+                    auto it = op->weights.find(slot);
+                    if (it == op->weights.end()) {
+                        if (!allow_zero_fill) return std::nullopt;
+                        parts.push_back(nullptr);
+                    } else {
+                        const WeightTensor* t = ctx.weights->find(it->second);
+                        if (!t) return std::nullopt;
+                        if (!proto) proto = t;
+                        else {
+                            if (t->dtype != proto->dtype || t->shape.size() != proto->shape.size()) return std::nullopt;
+                            for (size_t d = 1; d < t->shape.size(); ++d) {
+                                if (t->shape[d] != proto->shape[d]) return std::nullopt;
+                            }
+                        }
+                        parts.push_back(t);
+                    }
+                }
+                if (!proto) return std::nullopt;
+                WeightTensor out;
+                out.dtype = proto->dtype;
+                out.shape = proto->shape;
+                out.shape[0] = 0;
+                size_t total_bytes = 0;
+                size_t elem_sz = dtype_nbytes(out.dtype);
+                size_t row_elems = 1;
+                for (size_t d = 1; d < out.shape.size(); ++d) row_elems *= static_cast<size_t>(out.shape[d]);
+                for (size_t i = 0; i < oids.size(); ++i) {
+                    const TensorNode* otn = fn.get_tensor(fn.get_op(oids[i])->outputs[0]);
+                    int64_t ni = otn->shape.back();
+                    if (parts[i]) {
+                        out.shape[0] += parts[i]->shape[0];
+                        total_bytes += parts[i]->data.size();
+                    } else {
+                        (void)fill_dt;
+                        out.shape[0] += ni;
+                        total_bytes += static_cast<size_t>(ni) * row_elems * elem_sz;
+                    }
+                }
+                out.data.reserve(total_bytes);
+                for (size_t i = 0; i < oids.size(); ++i) {
+                    if (parts[i]) {
+                        out.data.insert(out.data.end(), parts[i]->data.begin(), parts[i]->data.end());
+                    } else {
+                        const TensorNode* otn = fn.get_tensor(fn.get_op(oids[i])->outputs[0]);
+                        size_t zbytes = static_cast<size_t>(otn->shape.back()) * row_elems * elem_sz;
+                        out.data.insert(out.data.end(), zbytes, 0u);
+                    }
+                }
+                return out;
+            };
 
             bool any_bias = false;
             int64_t total_N = 0;
             double before_lat = 0.0;
             std::vector<int64_t> n_sizes;
-            std::vector<double> cat_w;
-            std::vector<double> cat_b;
-
             bool valid = true;
             for (OpId oid : oids) {
                 const OpNode* op = fn.get_op(oid);
-                const WeightTensor* w = ctx.weights->find(op->weights.at("weight"));
-                if (!w || w->shape[1] != K) { valid = false; break; }
-                auto wf = w->to_f64();
-                if (!wf) { valid = false; break; }
-                cat_w.insert(cat_w.end(), wf->begin(), wf->end());
-                n_sizes.push_back(w->shape[0]);
-                total_N += w->shape[0];
+                const TensorNode* otn = fn.get_tensor(op->outputs[0]);
+                if (!otn || otn->shape.empty()) { valid = false; break; }
+                int64_t ni = otn->shape.back();
+                n_sizes.push_back(ni);
+                total_N += ni;
                 if (op->weights.contains("bias")) any_bias = true;
                 before_lat += ctx.tti.estimate_op_cost(fn, *op, ctx.weights, ctx.workload).latency_us;
             }
-            if (!valid) continue;
+            if (!valid || total_N <= 0) continue;
 
-            if (any_bias) {
-                for (size_t i = 0; i < oids.size(); ++i) {
-                    const OpNode* op = fn.get_op(oids[i]);
-                    if (auto bit = op->weights.find("bias"); bit != op->weights.end()) {
-                        if (const auto* bw = ctx.weights->find(bit->second)) {
-                            if (auto bf = bw->to_f64(); bf && static_cast<int64_t>(bf->size()) == n_sizes[i]) {
-                                cat_b.insert(cat_b.end(), bf->begin(), bf->end());
-                                continue;
-                            }
-                        }
-                    }
-                    cat_b.insert(cat_b.end(), static_cast<size_t>(n_sizes[i]), 0.0);
-                }
-            }
-
-            // Build candidate fused linear + slices and check TTI profitability
-            std::vector<int64_t> fused_shape = first_out->shape;
-            fused_shape.back() = total_N;
-            TensorNode fused_tn;
-            fused_tn.name = first_out->name + "_hfused";
-            fused_tn.dtype = first_out->dtype;
-            fused_tn.shape = fused_shape;
-            fused_tn.sym_shape = first_out->sym_shape;
-            fused_tn.recompute_bytes();
-
-            auto fused_wt = WeightTensor::from_f64(cat_w, {total_N, K}, w_dt);
-            if (!fused_wt) continue;
-            // Build a descriptive fused weight name preserving the common module prefix
-            // and leaf names so downstream `graph-quantize` rules still match accurately.
-            auto strip_weight_suffix = [](std::string_view k) -> std::string_view {
-                if (k.size() > 7 && k.ends_with(".weight")) return k.substr(0, k.size() - 7);
+            // Build descriptive fused weight prefix preserving common module path & leaf names
+            auto strip_weight_suffix = [&](std::string_view k) -> std::string_view {
+                std::string suf = "." + wslot;
+                if (k.size() > suf.size() && k.ends_with(suf)) return k.substr(0, k.size() - suf.size());
                 return k;
             };
             auto split_dots = [](std::string_view s) {
@@ -914,10 +1057,10 @@ public:
                 }
                 return parts;
             };
-            std::vector<std::string_view> common_parts = split_dots(strip_weight_suffix(first->weights.at("weight")));
+            std::vector<std::string_view> common_parts = split_dots(strip_weight_suffix(first->weights.at(wslot)));
             std::vector<std::string> leaf_names;
             for (size_t i = 0; i < oids.size(); ++i) {
-                auto parts = split_dots(strip_weight_suffix(fn.get_op(oids[i])->weights.at("weight")));
+                auto parts = split_dots(strip_weight_suffix(fn.get_op(oids[i])->weights.at(wslot)));
                 size_t k = 0;
                 while (k < common_parts.size() && k < parts.size() && common_parts[k] == parts[k]) ++k;
                 common_parts.resize(k);
@@ -940,23 +1083,90 @@ public:
             }
             std::string fw_base = fused_prefix + "." + leaf_tag;
             if (fw_base.size() > 120) fw_base.resize(120);
-            std::string fw_key = ctx.weights->add_unique(fw_base + ".weight", std::move(*fused_wt));
-            std::string fb_key;
-            if (any_bias) {
-                if (auto fused_bt = WeightTensor::from_f64(cat_b, {total_N}, w_dt)) {
-                    fb_key = ctx.weights->add_unique(fw_base + ".bias", std::move(*fused_bt));
+
+            // Construct fused op weights bit-exactly
+            OpNode fused_op;
+            fused_op.op = op_kind;
+            fused_op.inputs = {shared_in};
+            fused_op.attrs = first->attrs;
+            const std::string first_wkey = first->weights.at(wslot);
+            if (op_kind == "linear") {
+                json_set(fused_op.attrs, "pgo_key", make_json_string(first_wkey));
+                auto fw = concat_axis0("weight", false, first_w->dtype);
+                if (!fw) continue;
+                fused_op.weights["weight"] = ctx.weights->add_unique(fw_base + ".weight", std::move(*fw));
+            } else if (op_kind == "w4_linear" || op_kind == "w8_linear") {
+                auto fq = concat_axis0("qweight", false, first_w->dtype);
+                auto fs = concat_axis0("scales", false, KIRI_DTYPE_F16);
+                if (!fq || !fs) continue;
+                fused_op.weights["qweight"] = ctx.weights->add_unique(fw_base + ".qweight", std::move(*fq));
+                fused_op.weights["scales"] = ctx.weights->add_unique(fw_base + ".scales", std::move(*fs));
+                if (first->weights.contains("zero_points")) {
+                    auto fz = concat_axis0("zero_points", false, KIRI_DTYPE_F16);
+                    if (!fz) continue;
+                    fused_op.weights["zero_points"] = ctx.weights->add_unique(fw_base + ".zero_points", std::move(*fz));
+                }
+            } else if (op_kind == "e8_linear") {
+                auto fc = concat_axis0("codes", false, first_w->dtype);
+                auto fs = concat_axis0("scales", false, KIRI_DTYPE_F16);
+                if (!fc || !fs) continue;
+                fused_op.weights["codes"] = ctx.weights->add_unique(fw_base + ".codes", std::move(*fc));
+                fused_op.weights["scales"] = ctx.weights->add_unique(fw_base + ".scales", std::move(*fs));
+                if (first->weights.contains("scale_row")) {
+                    auto fsr = concat_axis0("scale_row", false, KIRI_DTYPE_F16);
+                    if (!fsr) continue;
+                    fused_op.weights["scale_row"] = ctx.weights->add_unique(fw_base + ".scale_row", std::move(*fsr));
+                }
+                if (auto fit = first->weights.find("fwht_signs"); fit != first->weights.end()) {
+                    fused_op.weights["fwht_signs"] = fit->second;
+                }
+            } else if (op_kind == "trellis_linear") {
+                // Bitstream format: full_region bytes + 4 trailing zero pad bytes per sibling!
+                WeightTensor fc;
+                fc.dtype = KIRI_DTYPE_U8;
+                size_t body_bytes = 0;
+                for (OpId oid : oids) {
+                    const WeightTensor* ct = ctx.weights->find(fn.get_op(oid)->weights.at("codes"));
+                    if (!ct || ct->data.size() < 4) { valid = false; break; }
+                    body_bytes += ct->data.size() - 4;
+                }
+                if (!valid) continue;
+                fc.data.reserve(body_bytes + 4);
+                for (OpId oid : oids) {
+                    const WeightTensor* ct = ctx.weights->find(fn.get_op(oid)->weights.at("codes"));
+                    fc.data.insert(fc.data.end(), ct->data.begin(), ct->data.end() - 4);
+                }
+                fc.data.insert(fc.data.end(), 4, 0u);
+                fc.shape = {static_cast<int64_t>(fc.data.size())};
+                auto fs = concat_axis0("scales", false, KIRI_DTYPE_F16);
+                if (!fs) continue;
+                fused_op.weights["codes"] = ctx.weights->add_unique(fw_base + ".codes", std::move(fc));
+                fused_op.weights["scales"] = ctx.weights->add_unique(fw_base + ".scales", std::move(*fs));
+                if (first->weights.contains("scale_row")) {
+                    auto fsr = concat_axis0("scale_row", false, KIRI_DTYPE_F16);
+                    if (!fsr) continue;
+                    fused_op.weights["scale_row"] = ctx.weights->add_unique(fw_base + ".scale_row", std::move(*fsr));
+                }
+                if (auto fit = first->weights.find("fwht_signs"); fit != first->weights.end()) {
+                    fused_op.weights["fwht_signs"] = fit->second;
                 }
             }
+            if (any_bias) {
+                auto fb = concat_axis0("bias", true, first_out->dtype);
+                if (fb) fused_op.weights["bias"] = ctx.weights->add_unique(fw_base + ".bias", std::move(*fb));
+            }
 
-            const std::string first_wkey = first->weights.at("weight");
+            std::vector<int64_t> fused_shape = first_out->shape;
+            fused_shape.back() = total_N;
+            TensorNode fused_tn;
+            fused_tn.name = first_out->name + "_hfused";
+            fused_tn.dtype = first_out->dtype;
+            fused_tn.shape = fused_shape;
+            fused_tn.sym_shape = first_out->sym_shape;
+            fused_tn.recompute_bytes();
+
             TensorId fused_tid = fn.add_tensor(fused_tn);
-            OpNode fused_op;
-            fused_op.op = "linear";
-            fused_op.inputs = {shared_in};
             fused_op.outputs = {fused_tid};
-            fused_op.weights["weight"] = fw_key;
-            if (!fb_key.empty()) fused_op.weights["bias"] = fb_key;
-            json_set(fused_op.attrs, "pgo_key", make_json_string(first_wkey));
 
             double after_lat = ctx.tti.estimate_op_cost(fn, fused_op, ctx.weights, ctx.workload).latency_us;
             int64_t offset = 0;
@@ -975,7 +1185,7 @@ public:
             if (!force && ctx.workload.objective == OptObjective::Latency && after_lat > before_lat + 1e-9) {
                 fn.erase_tensor(fused_tid);
                 ctx.remarks.push_back(PassRemark{
-                    RemarkKind::Missed, "horizontal-linear-fuse", fn.name, oids.front(), "linear",
+                    RemarkKind::Missed, "horizontal-linear-fuse", fn.name, oids.front(), op_kind,
                     "skipped horizontal fusion: not profitable on target TTI",
                     after_lat - before_lat, 0
                 });
@@ -1001,8 +1211,8 @@ public:
 
             any_changed = true;
             ctx.remarks.push_back(PassRemark{
-                RemarkKind::Applied, "horizontal-linear-fuse", fn.name, foid, "linear",
-                "horizontally fused " + std::to_string(oids.size()) + " sibling linears",
+                RemarkKind::Applied, "horizontal-linear-fuse", fn.name, foid, op_kind,
+                "horizontally fused " + std::to_string(oids.size()) + " sibling " + op_kind + " ops",
                 after_lat - before_lat, 0
             });
             ctx.am.invalidate(PreservedAnalyses::none());

@@ -179,6 +179,7 @@ public:
         // Embedding & gather
         reg("embedding", pure);
         reg("e8_embedding", pure);
+        reg("zipf_embedding", pure);
         reg("gather", pure);
 
         // Layout & views

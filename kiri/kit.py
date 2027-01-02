@@ -66,6 +66,17 @@ from kiri.rate_alloc import (
     collect_output_fisher,
     linear_mode_bytes,
 )
+from kiri.intra_fold import (
+    JointGatedMLP,
+    JointMLPInputReport,
+    KVHeadFoldReport,
+    NeuronFoldReport,
+    SmoothSwiGLUReport,
+    factorize_joint_gated_mlp,
+    fold_kv_heads,
+    fold_mlp_neurons,
+    smooth_swiglu_gauge,
+)
 from kiri.loop_fold import (
     DiagonalAdaptedLoopLinear,
     IsomorphicContainerReport,
@@ -147,6 +158,16 @@ __all__ = [
     "allocate_hybrid_loop_rates",
     "quantize_blocks_hybrid_asymmetric",
     "fold_blocks_hybrid",
+    # Intra-layer structural folding & gauge smoothing
+    "SmoothSwiGLUReport",
+    "KVHeadFoldReport",
+    "NeuronFoldReport",
+    "JointGatedMLP",
+    "JointMLPInputReport",
+    "smooth_swiglu_gauge",
+    "fold_kv_heads",
+    "fold_mlp_neurons",
+    "factorize_joint_gated_mlp",
     "hf_mr_stft_loss",
     "compute_jacobian_metric",
     "spectral_band_report",
@@ -849,10 +870,22 @@ def build_opt_pipeline(
     keep_conv_channels: Optional[float] = None,
     drop_redundant_blocks: Optional[float] = None,
     keep_block_ratio: Optional[float] = None,
+    bypass_scope: Optional[str] = None,
+    share_kv_stride: Optional[int] = None,
+    lm_head_rank: Optional[int] = None,
+    generate_draft: bool = False,
+    draft_keep_ratio: Optional[float] = None,
+    draft_bypass_scope: Optional[str] = None,
+    draft_kv_stride: Optional[int] = None,
+    draft_lm_head_vocab: Optional[int] = None,
+    draft_early_exit: Optional[int] = None,
+    draft_keep_layers: Optional[str] = None,
+    verify_max_tokens: Optional[int] = None,
     threads: int = 0,
 ) -> str:
     pipeline = passes or opt_level
     prefix: List[str] = []
+    suffix: List[str] = []
     protect_opt = f";protect={protect}" if protect else ""
     eff_scale_quant = _map_scale_format(scale_format)
     has_quant_stage = bool(embedding_precision or precision or layer_rules)
@@ -868,7 +901,14 @@ def build_opt_pipeline(
             bopts.append(f"max_ratio={drop_redundant_blocks}")
         if keep_block_ratio is not None:
             bopts.append(f"keep_ratio={keep_block_ratio}")
+        if bypass_scope:
+            bopts.append(f"scope={bypass_scope}")
         prefix.append(f"graph-block-bypass<{';'.join(bopts)}{protect_opt}>")
+    if share_kv_stride is not None and int(share_kv_stride) >= 2:
+        prefix.append(f"graph-kv-share<stride={int(share_kv_stride)}>")
+        prefix.append("dce")
+    if lm_head_rank is not None and int(lm_head_rank) > 0:
+        prefix.append(f"graph-lm-head-opt<rank={int(lm_head_rank)}{protect_opt}>")
     if has_calibration_data and not no_constant_folding:
         prefix.append("graph-const-fold")
     if fold_loops or loop_min_similarity is not None or loop_cluster_size is not None or loop_max_distance is not None:
@@ -943,7 +983,29 @@ def build_opt_pipeline(
         prefix.append(f"graph-quantize<{';'.join(qopts)}{protect_opt}>")
     if auto_fp16:
         prefix.append(f"graph-mixed-precision<keep_io_f32=1{protect_opt}>")
-    return (",".join(prefix) + "," + pipeline) if prefix else pipeline
+    if (
+        generate_draft
+        or draft_keep_ratio is not None
+        or draft_lm_head_vocab is not None
+        or draft_early_exit is not None
+        or draft_keep_layers is not None
+    ):
+        dopts = [f"keep_ratio={draft_keep_ratio if draft_keep_ratio is not None else 0.5}"]
+        if draft_bypass_scope:
+            dopts.append(f"scope={draft_bypass_scope}")
+        if draft_kv_stride is not None and int(draft_kv_stride) >= 2:
+            dopts.append(f"kv_share_stride={int(draft_kv_stride)}")
+        if draft_lm_head_vocab is not None and int(draft_lm_head_vocab) > 0:
+            dopts.append(f"lm_head_vocab={int(draft_lm_head_vocab)}")
+        if draft_early_exit is not None and int(draft_early_exit) > 0:
+            dopts.append(f"early_exit_layers={int(draft_early_exit)}")
+        if draft_keep_layers:
+            dopts.append(f"keep_layers={draft_keep_layers}")
+        if verify_max_tokens is not None and int(verify_max_tokens) >= 2:
+            dopts.append(f"max_verify_tokens={int(verify_max_tokens)}")
+        suffix.append(f"graph-gen-draft<{';'.join(dopts)}{protect_opt}>")
+    parts = [*prefix, pipeline, *suffix]
+    return ",".join(p for p in parts if p)
 
 
 # ---------------------------------------------------------------------------
@@ -2448,6 +2510,200 @@ class Recipe:
         )
         return self
 
+    def smooth_mlp_gauge(
+        self,
+        calibrate: Callable[[nn.Module], Any],
+        *,
+        alpha: float = 0.5,
+        blocks_attr: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+        group_size: int = 64,
+        clamp_range: Tuple[float, float] = (0.125, 8.0),
+    ) -> "Recipe":
+        """Lossless SwiGLU/GeGLU `up_proj <-> down_proj` gauge smoothing to absorb massive activations."""
+        rep = smooth_swiglu_gauge(
+            self.model,
+            calibrate,
+            alpha=alpha,
+            blocks_attr=blocks_attr,
+            block_indices=block_indices,
+            group_size=group_size,
+            clamp_range=clamp_range,
+        )
+        self.history.append(
+            {
+                "step": "smooth_mlp_gauge",
+                "num_layers": rep.num_layers,
+                "alpha": rep.alpha,
+                "spike_ratio_before": rep.spike_ratio_before,
+                "spike_ratio_after": rep.spike_ratio_after,
+            }
+        )
+        return self
+
+    def absorb_rms_norms(
+        self,
+        *,
+        blocks_attr: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+    ) -> "Recipe":
+        """Losslessly absorb RMSNorm weights into downstream Q/K/V and Gate/Up projections."""
+        from kiri.intra_fold import absorb_rms_norms
+
+        rep = absorb_rms_norms(self.model, blocks_attr=blocks_attr, block_indices=block_indices)
+        self.history.append(
+            {
+                "step": "absorb_rms_norms",
+                "num_norms_absorbed": rep.num_norms_absorbed,
+                "num_linears_updated": rep.num_linears_updated,
+            }
+        )
+        return self
+
+    def factorize_lm_head(
+        self,
+        calibrate: Optional[Callable[[nn.Module], Any]] = None,
+        *,
+        rank: Optional[int] = None,
+        rank_ratio: float = 0.5,
+        align_multiple: int = 32,
+        attr_name: str = "lm_head",
+        damp_rel: float = 1e-2,
+    ) -> "Recipe":
+        """C++23 Gram-weighted SVD low-rank bottleneck factorization for large-vocab `lm_head`."""
+        from kiri.intra_fold import factorize_lm_head
+
+        rep = factorize_lm_head(
+            self.model,
+            calibrate,
+            rank=rank,
+            rank_ratio=rank_ratio,
+            align_multiple=align_multiple,
+            attr_name=attr_name,
+            damp_rel=damp_rel,
+        )
+        self.history.append(
+            {
+                "step": "factorize_lm_head",
+                "vocab_size": rep.vocab_size,
+                "in_features": rep.in_features,
+                "bottleneck_rank": rep.bottleneck_rank,
+                "param_reduction_pct": rep.param_reduction_pct,
+            }
+        )
+        return self
+
+    def fold_kv_heads(
+        self,
+        calibrate: Callable[[nn.Module], Any],
+        *,
+        keep_kv_heads: int,
+        blocks_attr: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+        k_weight: float = 0.5,
+        v_weight: float = 0.5,
+        align_v_procrustes: bool = True,
+        refit_o_proj: bool = True,
+        damp_rel: float = 1e-2,
+    ) -> "Recipe":
+        """Zero-distillation intra-layer GQA/MHA KV head merging (cuts KV cache & K/V weights)."""
+        rep = fold_kv_heads(
+            self.model,
+            calibrate,
+            keep_kv_heads=keep_kv_heads,
+            blocks_attr=blocks_attr,
+            block_indices=block_indices,
+            k_weight=k_weight,
+            v_weight=v_weight,
+            align_v_procrustes=align_v_procrustes,
+            refit_o_proj=refit_o_proj,
+            damp_rel=damp_rel,
+        )
+        self.history.append(
+            {
+                "step": "fold_kv_heads",
+                "num_layers_folded": rep.num_layers_folded,
+                "orig_kv_heads": rep.orig_kv_heads,
+                "new_kv_heads": rep.new_kv_heads,
+                "kv_cache_reduction_pct": rep.kv_cache_reduction_pct,
+                "mean_pair_similarity": rep.mean_pair_similarity,
+            }
+        )
+        return self
+
+    def fold_mlp_neurons(
+        self,
+        calibrate: Callable[[nn.Module], Any],
+        *,
+        keep_ratio: float = 0.75,
+        align_multiple: int = 64,
+        blocks_attr: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+        merge_similar: bool = True,
+        merge_min_cosine: float = 0.25,
+        refit_down_proj: bool = True,
+        damp_rel: float = 1e-2,
+    ) -> "Recipe":
+        """Zero-distillation intra-layer SwiGLU/GeGLU neuron folding + anchored ridge `down_proj` refit."""
+        rep = fold_mlp_neurons(
+            self.model,
+            calibrate,
+            keep_ratio=keep_ratio,
+            align_multiple=align_multiple,
+            blocks_attr=blocks_attr,
+            block_indices=block_indices,
+            merge_similar=merge_similar,
+            merge_min_cosine=merge_min_cosine,
+            refit_down_proj=refit_down_proj,
+            damp_rel=damp_rel,
+        )
+        self.history.append(
+            {
+                "step": "fold_mlp_neurons",
+                "num_layers_folded": rep.num_layers_folded,
+                "orig_width": rep.orig_width,
+                "new_width": rep.new_width,
+                "width_reduction_pct": rep.width_reduction_pct,
+                "neurons_merged_avg": rep.neurons_merged_avg,
+            }
+        )
+        return self
+
+    def factorize_mlp_inputs(
+        self,
+        calibrate: Callable[[nn.Module], Any],
+        *,
+        rank: Optional[int] = None,
+        rank_ratio: float = 0.65,
+        align_multiple: int = 32,
+        blocks_attr: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+        activation: str = "silu",
+        damp_rel: float = 1e-2,
+    ) -> "Recipe":
+        """Zero-distillation Gram-weighted joint `[W_gate; W_up]` SVD bottleneck factorization."""
+        rep = factorize_joint_gated_mlp(
+            self.model,
+            calibrate,
+            rank=rank,
+            rank_ratio=rank_ratio,
+            align_multiple=align_multiple,
+            blocks_attr=blocks_attr,
+            block_indices=block_indices,
+            activation=activation,
+            damp_rel=damp_rel,
+        )
+        self.history.append(
+            {
+                "step": "factorize_mlp_inputs",
+                "num_layers_factorized": rep.num_layers_factorized,
+                "in_features": rep.in_features,
+                "bottleneck_rank": rep.bottleneck_rank,
+                "param_reduction_pct": rep.param_reduction_pct,
+            }
+        )
+        return self
+
     def polish(
         self,
         loss_fn: Callable[[int], torch.Tensor],
@@ -2698,6 +2954,17 @@ class ModelAdapter:
         loop_max_distance: Optional[int] = None,
         drop_redundant_blocks: Optional[float] = None,
         keep_block_ratio: Optional[float] = None,
+        bypass_scope: Optional[str] = None,
+        share_kv_stride: Optional[int] = None,
+        lm_head_rank: Optional[int] = None,
+        generate_draft: bool = False,
+        draft_keep_ratio: Optional[float] = None,
+        draft_bypass_scope: Optional[str] = None,
+        draft_kv_stride: Optional[int] = None,
+        draft_lm_head_vocab: Optional[int] = None,
+        draft_early_exit: Optional[int] = None,
+        draft_keep_layers: Optional[str] = None,
+        verify_max_tokens: Optional[int] = None,
         keep_mlp_width: Optional[float] = None,
         conv1x1_to_linear: bool = False,
         keep_conv_channels: Optional[float] = None,
@@ -2783,6 +3050,13 @@ class ModelAdapter:
             keep_conv_channels is not None,
             drop_redundant_blocks is not None,
             keep_block_ratio is not None,
+            share_kv_stride is not None,
+            lm_head_rank is not None,
+            bool(generate_draft),
+            draft_keep_ratio is not None,
+            draft_lm_head_vocab is not None,
+            draft_early_exit is not None,
+            draft_keep_layers is not None,
         ])
         prof_opts = {} if (pytorch_optimized and not explicit_c_opt) else self.default_opt_kwargs(profile)
         skip_c_opt = (opt_level.lower() == "none") and not explicit_c_opt and not prof_opts
@@ -2825,6 +3099,17 @@ class ModelAdapter:
                     keep_conv_channels=keep_conv_channels,
                     drop_redundant_blocks=drop_redundant_blocks,
                     keep_block_ratio=keep_block_ratio,
+                    bypass_scope=bypass_scope,
+                    share_kv_stride=share_kv_stride,
+                    lm_head_rank=lm_head_rank,
+                    generate_draft=generate_draft,
+                    draft_keep_ratio=draft_keep_ratio,
+                    draft_bypass_scope=draft_bypass_scope,
+                    draft_kv_stride=draft_kv_stride,
+                    draft_lm_head_vocab=draft_lm_head_vocab,
+                    draft_early_exit=draft_early_exit,
+                    draft_keep_layers=draft_keep_layers,
+                    verify_max_tokens=verify_max_tokens,
                     threads=threads,
                 )
 

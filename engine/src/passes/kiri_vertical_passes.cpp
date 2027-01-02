@@ -2,6 +2,7 @@
 
 #include "kiri_quant_passes.hpp"
 #include "../kiri_analysis.hpp"
+#include "../kiri_intra_fold.hpp"
 #include "../kiri_loop_align.hpp"
 #include "../kiri_pgo.hpp"
 #include "../kiri_solver.hpp"
@@ -25,8 +26,8 @@ using namespace quant_detail;
 
 bool is_compute_op_for_bypass(std::string_view op) {
     return op == "linear" || op == "w4_linear" || op == "w8_linear" || op == "e8_linear" ||
-           op == "shared_basis_linear" || op == "affine_bypass_ffn" || op == "licm_linear" ||
-           op == "conv1d" || op == "conv2d" || op == "sdpa" || op == "matmul";
+           op == "trellis_linear" || op == "shared_basis_linear" || op == "affine_bypass_ffn" ||
+           op == "licm_linear" || op == "conv1d" || op == "conv2d" || op == "sdpa" || op == "matmul";
 }
 
 bool is_f32_sensitive_op(std::string_view op) {
@@ -42,7 +43,7 @@ bool is_f16_eligible_op(std::string_view op) {
            op == "shared_fwht" || op == "shared_basis_linear" || op == "affine_bypass_ffn" ||
            op == "licm_linear" || op == "conv1d" || op == "conv2d" || op == "matmul" ||
            op == "sdpa" || op == "rope" || op == "rel_shift" || op == "embedding" ||
-           op == "e8_embedding" || op == "silu" || op == "gelu" || op == "relu" ||
+           op == "e8_embedding" || op == "zipf_embedding" || op == "silu" || op == "gelu" || op == "relu" ||
            op == "tanh" || op == "sigmoid" || op == "glu" || op == "add" || op == "sub" ||
            op == "mul" || op == "neg" || op == "scale" || op == "residual_add" ||
            op == "reshape" || op == "transpose" || op == "slice" || op == "concat" ||
@@ -55,7 +56,7 @@ bool is_pointwise_act_or_norm(std::string_view op) {
 }
 
 bool is_integer_input_slot(std::string_view op, size_t idx) {
-    if ((op == "embedding" || op == "e8_embedding") && idx == 0) return true;
+    if ((op == "embedding" || op == "e8_embedding" || op == "zipf_embedding") && idx == 0) return true;
     if (op == "rope" && idx == 1) return true;
     return false;
 }
@@ -865,10 +866,14 @@ public:
         const double max_ratio = ctx.get_opt_double("max_ratio", 0.0);
         const double keep_ratio = ctx.get_opt_double("keep_ratio", 1.0);
         const bool allow_const = ctx.get_opt_bool("allow_const", true);
+        const bool allow_stateful_kv = ctx.get_opt_bool("allow_stateful_kv", true);
+        const std::string scope = ctx.get_opt("scope", "all"); // "all" | "attn" | "mlp"
+        const std::string keep_indices_opt = ctx.get_opt("keep_indices", "");
+        const int early_exit_sites = static_cast<int>(ctx.get_opt_double("early_exit_sites", 0.0));
         const auto protect = split_list(ctx.get_opt("protect", ""), ',');
         const auto rules = parse_bypass_rules(ctx.get_opt("rules", ""));
 
-        if (max_ratio <= 0.0 && keep_ratio >= 1.0 && rules.empty()) {
+        if (max_ratio <= 0.0 && keep_ratio >= 1.0 && rules.empty() && keep_indices_opt.empty() && early_exit_sites <= 0) {
             return PreservedAnalyses::all();
         }
 
@@ -883,11 +888,14 @@ public:
             TensorId y_tid = INVALID_ID;
             double alpha = 1.0;
             std::unordered_set<OpId> ops;
+            std::vector<std::pair<TensorId, TensorId>> kv_passthroughs; // (kv_out_tid, kv_in_tid)
+            std::string kind = "other"; // "attn" | "mlp" | "other"
             double lat_saved = 0.0;
             int64_t weight_bytes = 0;
             double zero_dist = 1.0;
             double const_dist = 1.0;
             bool has_const_mean = false;
+            bool has_pgo_score = false;
             std::vector<double> const_vec;
             std::string explicit_mode;
         };
@@ -912,13 +920,16 @@ public:
                 TensorId b_tid = merge->inputs[static_cast<size_t>(1 - side)];
                 if (input_set.contains(b_tid) || du.use_count(b_tid) != 1 || output_set.contains(b_tid)) continue;
 
-                // Backward BFS from b_tid stopping at x_tid
+                // Backward BFS from b_tid stopping at x_tid (and auxiliary graph inputs like rope pos / kv_in)
                 std::unordered_set<OpId> sub_ops;
                 std::unordered_set<TensorId> sub_defs;
+                std::vector<std::pair<TensorId, TensorId>> kv_pts;
                 std::queue<TensorId> q;
                 q.push(b_tid);
                 bool ok = true;
                 bool has_compute = false;
+                bool has_attn = false;
+                bool has_mlp = false;
                 while (!q.empty() && ok) {
                     TensorId t = q.front();
                     q.pop();
@@ -930,24 +941,49 @@ public:
                     if (sub_ops.contains(pid)) continue;
                     const OpNode* pop = fn.get_op(pid);
                     if (!pop || !pop->alive) { ok = false; break; }
-                    if (ctx.op_reg.has_trait(pop->op, OpTraits::Stateful) ||
-                        !ctx.op_reg.has_trait(pop->op, OpTraits::Pure)) {
+                    const bool is_kv_upd = (pop->op == "kv_cache_update");
+                    if (is_kv_upd) {
+                        if (!allow_stateful_kv || pop->inputs.empty() || pop->outputs.size() != 1) {
+                            ok = false; break;
+                        }
+                        has_attn = true;
+                        if (pop->inputs.size() >= 2 && input_set.contains(pop->inputs[0])) {
+                            kv_pts.emplace_back(pop->outputs[0], pop->inputs[0]);
+                        }
+                    } else if (ctx.op_reg.has_trait(pop->op, OpTraits::Stateful) ||
+                               !ctx.op_reg.has_trait(pop->op, OpTraits::Pure)) {
                         ok = false; break;
                     }
                     if (op_has_protected_weight(*pop, protect)) { ok = false; break; }
                     sub_ops.insert(pid);
                     if (is_compute_op_for_bypass(pop->op)) has_compute = true;
+                    if (pop->op == "sdpa") has_attn = true;
+                    if (pop->op == "silu" || pop->op == "gelu" || pop->op == "glu" || pop->op == "relu") has_mlp = true;
                     for (TensorId ot : pop->outputs) sub_defs.insert(ot);
-                    for (TensorId it : pop->inputs) {
-                        if (it != x_tid) q.push(it);
+                    for (size_t ii = 0; ii < pop->inputs.size(); ++ii) {
+                        TensorId it = pop->inputs[ii];
+                        if (it == x_tid) continue;
+                        // Allow graph inputs for auxiliary slots (rope pos, kv_cache_update kv_in/pos, sdpa mask)
+                        if (input_set.contains(it)) {
+                            bool aux_ok = (pop->op == "rope" && ii >= 1) ||
+                                          (is_kv_upd && (ii == 0 || ii >= 2)) ||
+                                          (pop->op == "sdpa" && ii >= 3);
+                            if (aux_ok) continue;
+                            ok = false; break;
+                        }
+                        q.push(it);
                     }
                 }
                 if (!ok || !has_compute || sub_ops.empty()) continue;
 
-                // Verify single-exit: no internal tensor (other than b_tid) escapes sub_ops
+                // Verify single-exit: no internal tensor (other than b_tid and kv_cache_update graph outputs) escapes
+                std::unordered_set<TensorId> kv_out_set;
+                for (const auto& [ko, _] : kv_pts) kv_out_set.insert(ko);
                 for (TensorId dt : sub_defs) {
                     if (dt == b_tid) continue;
-                    if (output_set.contains(dt)) { ok = false; break; }
+                    if (output_set.contains(dt)) {
+                        if (!kv_out_set.contains(dt)) { ok = false; break; }
+                    }
                     if (auto cit = du.consumers.find(dt); cit != du.consumers.end()) {
                         for (OpId uoid : cit->second) {
                             if (!sub_ops.contains(uoid)) { ok = false; break; }
@@ -957,6 +993,10 @@ public:
                 }
                 if (!ok) continue;
 
+                std::string kind = has_attn ? "attn" : (has_mlp ? "mlp" : "other");
+                if (scope == "attn" && kind != "attn") continue;
+                if (scope == "mlp" && kind != "mlp") continue;
+
                 // Gather cost & explicit rule match
                 BranchSite bs;
                 bs.merge_id = oid;
@@ -965,6 +1005,8 @@ public:
                 bs.y_tid = y_tid;
                 bs.alpha = alpha;
                 bs.ops = std::move(sub_ops);
+                bs.kv_passthroughs = std::move(kv_pts);
+                bs.kind = std::move(kind);
 
                 std::string match_key;
                 for (OpId soid : bs.ops) {
@@ -1001,11 +1043,13 @@ public:
                 }
                 if (b_pgo && b_pgo->residual_ratio >= 0.0) {
                     bs.zero_dist = b_pgo->residual_ratio * b_pgo->residual_ratio;
+                    bs.has_pgo_score = true;
                 } else if (b_pgo && !b_pgo->out_rms.empty()) {
                     double acc = 0.0;
                     for (double v : b_pgo->out_rms) acc += v * v;
                     double mean_r2 = acc / static_cast<double>(b_pgo->out_rms.size());
                     bs.zero_dist = (alpha * alpha * mean_r2) / in_rms_sq;
+                    bs.has_pgo_score = true;
                 } else {
                     bs.zero_dist = 1.0;
                 }
@@ -1028,49 +1072,77 @@ public:
 
         if (sites.empty()) return PreservedAnalyses::all();
 
-        // Decide which sites to bypass and mode ("none" | "zero" | "const")
-        std::vector<std::string> choice(sites.size(), "none");
-        std::vector<size_t> rd_indices;
-        for (size_t i = 0; i < sites.size(); ++i) {
-            if (!sites[i].explicit_mode.empty()) {
-                choice[i] = sites[i].explicit_mode;
-            } else if (max_ratio > 0.0) {
-                double z_ratio = std::sqrt(std::max(0.0, sites[i].zero_dist));
-                double c_ratio = sites[i].has_const_mean ? std::sqrt(std::max(0.0, sites[i].const_dist)) : 1e9;
-                if (z_ratio <= max_ratio && z_ratio <= c_ratio) {
-                    choice[i] = "zero";
-                } else if (allow_const && sites[i].has_const_mean && c_ratio <= max_ratio) {
-                    choice[i] = "const";
-                }
-            } else if (keep_ratio < 1.0) {
-                rd_indices.push_back(i);
-            }
+        // Position-aware prior for sites without PGO stats: preserve boundary layers (first/last)
+        // and prefer skipping middle-to-late blocks (and Attention sub-blocks first when scope=="all").
+        const size_t n_sites = sites.size();
+        for (size_t i = 0; i < n_sites; ++i) {
+            if (sites[i].has_pgo_score) continue;
+            double frac = (n_sites > 1) ? (static_cast<double>(i) / static_cast<double>(n_sites - 1)) : 0.5;
+            // Peak importance at frac=0.0 and frac=1.0; lowest distortion around frac=0.65
+            double d_mid = std::abs(frac - 0.65);
+            double prior = 0.6 + 0.8 * d_mid * d_mid;
+            if (scope == "all" && sites[i].kind == "attn") prior *= 0.90;
+            sites[i].zero_dist = prior;
         }
 
-        if (keep_ratio < 1.0 && !rd_indices.empty()) {
-            std::vector<SiteCandidates> rd_sites;
-            double total_lat = 0.0;
-            for (size_t idx : rd_indices) {
-                const auto& bs = sites[idx];
-                total_lat += bs.lat_saved;
-                SiteCandidates sc;
-                sc.site_name = "blk_" + std::to_string(idx);
-                sc.weight = 1.0;
-                sc.options.push_back(CandidateOption{"none", "keep", bs.lat_saved, static_cast<double>(bs.weight_bytes), 0.0, "{}"});
-                sc.options.push_back(CandidateOption{"zero", "bypass_zero", 0.0, 0.0, bs.zero_dist, "{}"});
-                if (allow_const && bs.has_const_mean) {
-                    sc.options.push_back(CandidateOption{"const", "bypass_const", 0.5, static_cast<double>(bs.const_vec.size() * 4), bs.const_dist, "{}"});
-                }
-                rd_sites.push_back(std::move(sc));
+        // Decide which sites to bypass and mode ("none" | "zero" | "const")
+        std::vector<std::string> choice(sites.size(), "none");
+        if (!keep_indices_opt.empty()) {
+            // Explicit site-index keep set (used by calibrated draft layer selection)
+            std::unordered_set<size_t> keep_set;
+            for (const std::string& tok : split_list(keep_indices_opt, ',')) {
+                try { keep_set.insert(static_cast<size_t>(std::stoul(tok))); } catch (...) {}
             }
-            SolverConfig cfg;
-            cfg.objective = OptObjective::Latency;
-            cfg.budget_cost = total_lat * keep_ratio;
-            if (auto sol = solve_global_rd(rd_sites, cfg)) {
+            for (size_t i = 0; i < sites.size(); ++i) {
+                if (!keep_set.contains(i)) choice[i] = "zero";
+            }
+        } else if (early_exit_sites > 0) {
+            for (size_t i = static_cast<size_t>(early_exit_sites); i < sites.size(); ++i) {
+                choice[i] = "zero";
+            }
+        } else {
+            std::vector<size_t> rd_indices;
+            for (size_t i = 0; i < sites.size(); ++i) {
+                if (!sites[i].explicit_mode.empty()) {
+                    choice[i] = sites[i].explicit_mode;
+                } else if (max_ratio > 0.0) {
+                    double z_ratio = std::sqrt(std::max(0.0, sites[i].zero_dist));
+                    double c_ratio = sites[i].has_const_mean ? std::sqrt(std::max(0.0, sites[i].const_dist)) : 1e9;
+                    if (z_ratio <= max_ratio && z_ratio <= c_ratio) {
+                        choice[i] = "zero";
+                    } else if (allow_const && sites[i].has_const_mean && c_ratio <= max_ratio) {
+                        choice[i] = "const";
+                    }
+                } else if (keep_ratio < 1.0) {
+                    rd_indices.push_back(i);
+                }
+            }
+
+            if (keep_ratio < 1.0 && !rd_indices.empty()) {
+                std::vector<SiteCandidates> rd_sites;
+                double total_lat = 0.0;
                 for (size_t idx : rd_indices) {
-                    if (auto it = sol->selected_option_ids.find("blk_" + std::to_string(idx));
-                        it != sol->selected_option_ids.end()) {
-                        choice[idx] = it->second;
+                    const auto& bs = sites[idx];
+                    total_lat += bs.lat_saved;
+                    SiteCandidates sc;
+                    sc.site_name = "blk_" + std::to_string(idx);
+                    sc.weight = 1.0;
+                    sc.options.push_back(CandidateOption{"none", "keep", bs.lat_saved, static_cast<double>(bs.weight_bytes), 0.0, "{}"});
+                    sc.options.push_back(CandidateOption{"zero", "bypass_zero", 0.0, 0.0, bs.zero_dist, "{}"});
+                    if (allow_const && bs.has_const_mean) {
+                        sc.options.push_back(CandidateOption{"const", "bypass_const", 0.5, static_cast<double>(bs.const_vec.size() * 4), bs.const_dist, "{}"});
+                    }
+                    rd_sites.push_back(std::move(sc));
+                }
+                SolverConfig cfg;
+                cfg.objective = OptObjective::Latency;
+                cfg.budget_cost = total_lat * keep_ratio;
+                if (auto sol = solve_global_rd(rd_sites, cfg)) {
+                    for (size_t idx : rd_indices) {
+                        if (auto it = sol->selected_option_ids.find("blk_" + std::to_string(idx));
+                            it != sol->selected_option_ids.end()) {
+                            choice[idx] = it->second;
+                        }
                     }
                 }
             }
@@ -1133,10 +1205,20 @@ public:
             for (OpId soid : bs.ops) {
                 fn.erase_op(soid);
             }
+            // Preserve exact KV-cache graph output names via identity reshape pass-through
+            for (const auto& [kv_out, kv_in] : bs.kv_passthroughs) {
+                if (output_set.contains(kv_out)) {
+                    OpNode pt;
+                    pt.op = "reshape";
+                    pt.inputs = {kv_in};
+                    pt.outputs = {kv_out};
+                    fn.append_op(std::move(pt));
+                }
+            }
             changed = true;
             ctx.remarks.push_back(PassRemark{
                 RemarkKind::Applied, "graph-block-bypass", fn.name, bs.merge_id, mode == "zero" ? "bypass_zero" : "bypass_const",
-                "bypassed residual block (" + std::to_string(bs.ops.size()) + " ops) via " + mode,
+                "bypassed " + bs.kind + " residual sub-block (" + std::to_string(bs.ops.size()) + " ops) via " + mode,
                 -bs.lat_saved, -bs.weight_bytes
             });
         }
@@ -1552,6 +1634,562 @@ public:
     }
 };
 
+// =========================================================================
+// Pass 6: Cross-Layer KV Sharing (`graph-kv-share` — CLA / YOCO Wiring)
+// =========================================================================
+
+class GraphKVSharePass final : public FunctionPass {
+public:
+    std::string_view name() const override { return "graph-kv-share"; }
+
+    std::expected<PreservedAnalyses, std::string> run(IRFunction& fn, PassContext& ctx) override {
+        const int stride = std::max(1, static_cast<int>(ctx.get_opt_double("stride", 2.0)));
+        const int start_layer = std::max(0, static_cast<int>(ctx.get_opt_double("start_layer", 0.0)));
+        const int end_layer = static_cast<int>(ctx.get_opt_double("end_layer", -1.0));
+        if (stride < 2) return PreservedAnalyses::all();
+
+        DefUseResult du = DefUseAnalysis::compute(fn, ctx.weights, ctx.tti, ctx.workload);
+        std::unordered_set<TensorId> output_set(fn.output_ids.begin(), fn.output_ids.end());
+
+        std::vector<OpId> sdpa_ops;
+        for (OpId oid : fn.op_order) {
+            const OpNode* op = fn.get_op(oid);
+            if (!op || !op->alive || op->op != "sdpa" || op->inputs.size() < 3) continue;
+            sdpa_ops.push_back(oid);
+        }
+        const int n_sdpa = static_cast<int>(sdpa_ops.size());
+        if (n_sdpa < 2) return PreservedAnalyses::all();
+
+        const int eff_end = (end_layer >= 0 && end_layer <= n_sdpa) ? end_layer : n_sdpa;
+        bool changed = false;
+
+        for (int i = start_layer; i < eff_end; ++i) {
+            const int rel = i - start_layer;
+            if ((rel % stride) == 0) continue; // donor layer
+            const int donor_idx = start_layer + (rel / stride) * stride;
+            if (donor_idx < 0 || donor_idx >= i) continue;
+
+            const OpNode* donor = fn.get_op(sdpa_ops[static_cast<size_t>(donor_idx)]);
+            OpNode* follower = fn.get_op(sdpa_ops[static_cast<size_t>(i)]);
+            if (!donor || !follower) continue;
+
+            const TensorId dk = donor->inputs[1], dv = donor->inputs[2];
+            const TensorId fk = follower->inputs[1], fv = follower->inputs[2];
+            if (dk == fk && dv == fv) continue;
+
+            const TensorNode* dkt = fn.get_tensor(dk);
+            const TensorNode* dvt = fn.get_tensor(dv);
+            const TensorNode* fkt = fn.get_tensor(fk);
+            const TensorNode* fvt = fn.get_tensor(fv);
+            if (!dkt || !dvt || !fkt || !fvt) continue;
+            if (dkt->dtype != fkt->dtype || dkt->shape != fkt->shape) continue;
+            if (dvt->dtype != fvt->dtype || dvt->shape != fvt->shape) continue;
+
+            // Rewire follower SDPA K, V inputs to donor's K, V tensors!
+            follower->inputs[1] = dk;
+            follower->inputs[2] = dv;
+
+            // If follower's old K/V came from `kv_cache_update(kv_in, new_kv, ...)` with graph output,
+            // replace that `kv_cache_update` with a pass-through identity `reshape(kv_in) -> kv_out`
+            // so DCE eliminates follower's entire k_proj / v_proj / rope(K) / k_norm chain!
+            for (TensorId old_kv : {fk, fv}) {
+                OpId prod_id = du.get_producer(old_kv);
+                OpNode* prod = fn.get_op(prod_id);
+                if (!prod || !prod->alive || prod->op != "kv_cache_update" || prod->inputs.empty()) continue;
+                bool other_use = false;
+                if (auto cit = du.consumers.find(old_kv); cit != du.consumers.end()) {
+                    for (OpId cid : cit->second) {
+                        if (cid != sdpa_ops[static_cast<size_t>(i)]) { other_use = true; break; }
+                    }
+                }
+                if (other_use) continue;
+                TensorId kv_in = prod->inputs[0];
+                if (output_set.contains(old_kv)) {
+                    prod->op = "reshape";
+                    prod->inputs = {kv_in};
+                    prod->attrs = make_json_object();
+                    prod->weights.clear();
+                } else {
+                    fn.erase_op(prod_id);
+                }
+            }
+
+            changed = true;
+            ctx.remarks.push_back(PassRemark{
+                RemarkKind::Applied, "graph-kv-share", fn.name, sdpa_ops[static_cast<size_t>(i)], "sdpa",
+                "shared K/V tensors from attention layer " + std::to_string(donor_idx) +
+                    " into layer " + std::to_string(i),
+                0.0, 0
+            });
+        }
+
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
+// =========================================================================
+// Pass 7: Large-Vocab `lm_head` Low-Rank Bottleneck (`graph-lm-head-opt`)
+// =========================================================================
+
+class GraphLMHeadOptPass final : public FunctionPass {
+public:
+    std::string_view name() const override { return "graph-lm-head-opt"; }
+
+    std::expected<PreservedAnalyses, std::string> run(IRFunction& fn, PassContext& ctx) override {
+        if (!ctx.weights) return PreservedAnalyses::all();
+        const int req_rank = static_cast<int>(ctx.get_opt_double("rank", 0.0));
+        const double rank_ratio = ctx.get_opt_double("rank_ratio", 0.5);
+        const int64_t min_vocab = static_cast<int64_t>(ctx.get_opt_double("min_vocab", 16384.0));
+        const double damp_rel = ctx.get_opt_double("damp_rel", 1e-2);
+        const int align_mult = std::max(1, static_cast<int>(ctx.get_opt_double("align_multiple", 32.0)));
+        const auto protect = split_list(ctx.get_opt("protect", ""), ',');
+
+        bool changed = false;
+        std::vector<OpId> snapshot = fn.op_order;
+        for (OpId oid : snapshot) {
+            OpNode* op = fn.get_op(oid);
+            if (!op || !op->alive || op->op != "linear" || op->inputs.size() != 1 || op->outputs.size() != 1) continue;
+            if (op->attrs.find("fused_act") || op->attrs.get_bool("fused_residual", false)) continue;
+            auto wit = op->weights.find("weight");
+            if (wit == op->weights.end()) continue;
+            if (is_protected(wit->second, protect)) continue;
+            const WeightTensor* wt = ctx.weights->find(wit->second);
+            if (!wt || wt->shape.size() != 2 || !is_floating_dtype(wt->dtype)) continue;
+
+            const int64_t V = wt->shape[0];
+            const int64_t D = wt->shape[1];
+            const bool name_is_lm_head = (wit->second.find("lm_head") != std::string::npos);
+            if (V < min_vocab && !name_is_lm_head) continue;
+            if (D < 16) continue;
+
+            int r = req_rank > 0
+                        ? req_rank
+                        : std::max(align_mult, static_cast<int>(std::llround((static_cast<double>(D) * rank_ratio) / align_mult)) * align_mult);
+            r = std::min<int>(r, static_cast<int>(std::min(D - 1, V - 1)));
+            if (r <= 0 || (r * D + V * r) >= (V * D)) continue;
+
+            auto wf64 = wt->to_f64();
+            if (!wf64) continue;
+            std::vector<float> wf32(wf64->size());
+            for (size_t i = 0; i < wf64->size(); ++i) wf32[i] = static_cast<float>((*wf64)[i]);
+
+            const double* gram_ptr = nullptr;
+            std::vector<double> gram_buf;
+            if (ctx.pgo) {
+                if (const auto* st = ctx.pgo->find_for_op(*op, &fn); st && st->has_gram() && st->dim == D) {
+                    gram_buf = st->gram;
+                    gram_ptr = gram_buf.data();
+                }
+            }
+
+            std::vector<float> v_f32(static_cast<size_t>(r) * static_cast<size_t>(D));
+            std::vector<float> u_f32(static_cast<size_t>(V) * static_cast<size_t>(r));
+            if (!factorize_linear_gram_svd_f32(
+                    wf32.data(), gram_ptr, static_cast<int>(V), static_cast<int>(D), r, damp_rel,
+                    v_f32.data(), u_f32.data())) {
+                continue;
+            }
+
+            std::vector<double> v_f64(v_f32.begin(), v_f32.end());
+            std::vector<double> u_f64(u_f32.begin(), u_f32.end());
+            auto v_wt = WeightTensor::from_f64(v_f64, {r, D}, wt->dtype);
+            auto u_wt = WeightTensor::from_f64(u_f64, {V, r}, wt->dtype);
+            if (!v_wt || !u_wt) continue;
+
+            const size_t before_bytes = wt->nbytes();
+            const size_t after_bytes = v_wt->nbytes() + u_wt->nbytes();
+            const std::string base_key = wit->second;
+            std::string vk = ctx.weights->add_unique(base_key + ".bottleneck_v", std::move(*v_wt));
+            std::string uk = ctx.weights->add_unique(base_key + ".bottleneck_u", std::move(*u_wt));
+
+            const TensorNode* in_tn = fn.get_tensor(op->inputs[0]);
+            const TensorNode* out_tn = fn.get_tensor(op->outputs[0]);
+            if (!in_tn || !out_tn || in_tn->shape.empty()) continue;
+
+            TensorNode mid_tn;
+            mid_tn.name = out_tn->name + "_lm_r" + std::to_string(r);
+            mid_tn.dtype = out_tn->dtype;
+            mid_tn.shape = in_tn->shape;
+            mid_tn.shape.back() = r;
+            mid_tn.sym_shape = in_tn->sym_shape;
+            if (!mid_tn.sym_shape.empty()) mid_tn.sym_shape.back() = std::to_string(r);
+            mid_tn.recompute_bytes();
+            TensorId mid_tid = fn.add_tensor(std::move(mid_tn));
+
+            OpNode proj_in;
+            proj_in.op = "linear";
+            proj_in.inputs = {op->inputs[0]};
+            proj_in.outputs = {mid_tid};
+            proj_in.weights["weight"] = std::move(vk);
+
+            op->inputs[0] = mid_tid;
+            op->weights["weight"] = std::move(uk);
+            fn.insert_op_before(oid, std::move(proj_in));
+
+            changed = true;
+            ctx.remarks.push_back(PassRemark{
+                RemarkKind::Applied, "graph-lm-head-opt", fn.name, oid, "linear",
+                "factorized lm_head [" + std::to_string(V) + "x" + std::to_string(D) + "] via rank-" +
+                    std::to_string(r) + (gram_ptr ? " Gram-SVD" : " SVD"),
+                0.0, static_cast<int64_t>(after_bytes) - static_cast<int64_t>(before_bytes)
+            });
+        }
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
+// =========================================================================
+// Pass 8: Zero-Byte Multi-Function Self-Speculative Draft (`graph-gen-draft`)
+// =========================================================================
+
+class GraphGenDraftPass final : public ModulePass {
+public:
+    std::string_view name() const override { return "graph-gen-draft"; }
+
+    std::expected<PreservedAnalyses, std::string> run(IRModule& mod, PassContext& ctx) override {
+        const std::string req_src = ctx.get_opt("source", "");
+        const std::string req_draft = ctx.get_opt("draft_name", "");
+        const std::string req_verify = ctx.get_opt("verify_name", "verify_step");
+        const bool emit_verify = ctx.get_opt_bool("emit_verify", true);
+        const int64_t max_verify_tokens = std::max<int64_t>(2, static_cast<int64_t>(ctx.get_opt_double("max_verify_tokens", 8.0)));
+        const double keep_ratio = ctx.get_opt_double("keep_ratio", 0.5);
+        const std::string scope = ctx.get_opt("scope", "all");
+        const int kv_share_stride = static_cast<int>(ctx.get_opt_double("kv_share_stride", 1.0));
+        const int early_exit_layers = static_cast<int>(ctx.get_opt_double("early_exit_layers", 0.0));
+        const std::string keep_layers_opt = ctx.get_opt("keep_layers", "");
+        const int64_t lm_head_vocab = static_cast<int64_t>(ctx.get_opt_double("lm_head_vocab", 0.0));
+        const std::string shortlist_ids_key = ctx.get_opt("shortlist_ids_key", "");
+        const std::string protect = ctx.get_opt("protect", "");
+
+        // Resolve source function (prefer "decode" / "decode_step" if present, else default_function)
+        const IRFunction* src_fn = nullptr;
+        if (!req_src.empty()) {
+            src_fn = mod.find_function(req_src);
+        } else if (const auto* dec = mod.find_function("decode")) {
+            src_fn = dec;
+        } else if (const auto* dec_s = mod.find_function("decode_step")) {
+            src_fn = dec_s;
+        } else if (const auto* def = mod.find_function(mod.default_function)) {
+            src_fn = def;
+        } else if (!mod.functions.empty()) {
+            src_fn = &mod.functions.front();
+        }
+        if (!src_fn) return PreservedAnalyses::all();
+
+        const std::string src_name = src_fn->name;
+        const std::string draft_name = req_draft.empty() ? ("draft_" + src_name) : req_draft;
+        const size_t weights_bytes_before = ctx.weights ? ctx.weights->total_bytes() : 0;
+
+        // Helper: clamp token-input symbolic sequence dimension (e.g. "S") to `max_s`
+        auto clamp_seq_sym = [](IRFunction& f, int64_t max_s) {
+            if (f.input_ids.empty()) return;
+            const TensorNode* in0 = f.get_tensor(f.input_ids[0]);
+            if (!in0 || in0->sym_shape.empty()) return;
+            std::string seq_sym = in0->sym_shape.back();
+            auto it = f.max_dims.find(seq_sym);
+            if (it == f.max_dims.end() || it->second <= max_s) return;
+            it->second = max_s;
+            for (TensorNode& tn : f.tensors) {
+                if (!tn.alive) continue;
+                bool touched = false;
+                for (size_t d = 0; d < tn.sym_shape.size() && d < tn.shape.size(); ++d) {
+                    if (tn.sym_shape[d] == seq_sym) {
+                        tn.shape[d] = max_s;
+                        touched = true;
+                    }
+                }
+                if (touched) tn.recompute_bytes();
+            }
+        };
+
+        // Helper: lightweight backward-liveness DCE inside a function
+        auto run_local_dce = [&](IRFunction& f) {
+            std::unordered_set<TensorId> live_t(f.output_ids.begin(), f.output_ids.end());
+            bool progress = true;
+            while (progress) {
+                progress = false;
+                for (auto it = f.op_order.rbegin(); it != f.op_order.rend(); ++it) {
+                    const OpNode* op = f.get_op(*it);
+                    if (!op || !op->alive) continue;
+                    bool needed = ctx.op_reg.has_trait(op->op, OpTraits::Stateful);
+                    if (!needed) {
+                        for (TensorId ot : op->outputs) {
+                            if (live_t.contains(ot)) { needed = true; break; }
+                        }
+                    }
+                    if (needed) {
+                        for (TensorId it_id : op->inputs) {
+                            if (live_t.insert(it_id).second) progress = true;
+                        }
+                    }
+                }
+            }
+            for (OpId oid : std::vector<OpId>(f.op_order)) {
+                const OpNode* op = f.get_op(oid);
+                if (!op || !op->alive) continue;
+                bool needed = ctx.op_reg.has_trait(op->op, OpTraits::Stateful);
+                if (!needed) {
+                    for (TensorId ot : op->outputs) {
+                        if (live_t.contains(ot)) { needed = true; break; }
+                    }
+                }
+                if (!needed) f.erase_op(oid);
+            }
+        };
+
+        // -----------------------------------------------------------------
+        // Part A: Generate batched `verify_step` (+0 B weights, tiny arena!)
+        //   Removes final last-token `slice(axis=1, start=-1)` before lm_head
+        //   so ONE call verifies all `K+1` tokens `[last_tok, d_0..d_{K-1}]`!
+        // -----------------------------------------------------------------
+        std::string actual_verify_name;
+        if (emit_verify && mod.find_function(req_verify) == nullptr) {
+            IRFunction vfn = *src_fn;
+            vfn.name = req_verify;
+            clamp_seq_sym(vfn, max_verify_tokens);
+            bool unsliced = false;
+            if (!vfn.output_ids.empty()) {
+                DefUseResult vdu = DefUseAnalysis::compute(vfn, ctx.weights, ctx.tti, ctx.workload);
+                TensorId log_tid = vfn.output_ids[0];
+                OpId lm_id = vdu.get_producer(log_tid);
+                OpNode* lm_op = vfn.get_op(lm_id);
+                if (lm_op && lm_op->alive && !lm_op->inputs.empty()) {
+                    TensorId lm_in = lm_op->inputs[0];
+                    OpId sl_id = vdu.get_producer(lm_in);
+                    OpNode* sl_op = vfn.get_op(sl_id);
+                    if (sl_op && sl_op->alive && sl_op->op == "slice" && sl_op->inputs.size() == 1 &&
+                        vdu.use_count(lm_in) == 1) {
+                        int64_t ax = sl_op->attrs.get_int("axis", 0);
+                        int64_t st = sl_op->attrs.get_int("start", 0);
+                        TensorId h_full = sl_op->inputs[0];
+                        const TensorNode* hf_tn = vfn.get_tensor(h_full);
+                        TensorNode* log_tn = vfn.get_tensor(log_tid);
+                        if (hf_tn && log_tn && hf_tn->shape.size() == 3 && log_tn->shape.size() == 3 &&
+                            (ax == 1 || ax == -2) && st == -1) {
+                            lm_op->inputs[0] = h_full;
+                            vfn.erase_op(sl_id);
+                            vfn.erase_tensor(lm_in);
+                            log_tn->shape[1] = hf_tn->shape[1];
+                            if (hf_tn->sym_shape.size() == 3) {
+                                log_tn->sym_shape = {
+                                    hf_tn->sym_shape[0],
+                                    hf_tn->sym_shape[1],
+                                    std::to_string(log_tn->shape[2]),
+                                };
+                            }
+                            log_tn->recompute_bytes();
+                            unsliced = true;
+                        }
+                    }
+                }
+            }
+            if (unsliced) {
+                auto varena = vfn.plan_arena(true);
+                if (!varena) return std::unexpected("graph-gen-draft verify_step arena plan failed: " + varena.error());
+                actual_verify_name = req_verify;
+                mod.functions.push_back(std::move(vfn));
+            }
+        } else if (mod.find_function(req_verify) != nullptr) {
+            actual_verify_name = req_verify;
+        }
+
+        // -----------------------------------------------------------------
+        // Part B: Generate `draft_<source>` (Early-Exit / Calibrated / Bypass + Shortlist lm_head!)
+        // -----------------------------------------------------------------
+        if (mod.find_function(draft_name) != nullptr) {
+            return actual_verify_name.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+        }
+
+        // Re-fetch src_fn pointer (vector may have reallocated when pushing verify_step!)
+        src_fn = mod.find_function(src_name);
+        if (!src_fn) return PreservedAnalyses::all();
+        IRFunction draft = *src_fn;
+        draft.name = draft_name;
+        const size_t target_ops = draft.live_op_count();
+        clamp_seq_sym(draft, max_verify_tokens);
+
+        // 1. Layer/sub-block reduction on cloned draft (Early-Exit, Calibrated keep_layers, or RD keep_ratio)
+        if (!keep_layers_opt.empty()) {
+            // Each Transformer layer has 2 residual sub-blocks (attn + mlp) when `has_sdpa`, else 1
+            bool has_sdpa = false;
+            for (OpId oid : draft.op_order) {
+                if (const OpNode* op = draft.get_op(oid); op && op->alive && op->op == "sdpa") { has_sdpa = true; break; }
+            }
+            int sub_per_layer = has_sdpa ? 2 : 1;
+            std::string site_indices;
+            for (const std::string& tok : split_list(keep_layers_opt, ',')) {
+                try {
+                    int li = std::stoi(tok);
+                    for (int s = 0; s < sub_per_layer; ++s) {
+                        if (!site_indices.empty()) site_indices += ",";
+                        site_indices += std::to_string(li * sub_per_layer + s);
+                    }
+                } catch (...) {}
+            }
+            AnalysisManager draft_am;
+            PassContext sub_ctx{ctx.weights, ctx.tti, ctx.workload, ctx.op_reg, draft_am, ctx.remarks, {}, false, ctx.pgo};
+            sub_ctx.options["keep_indices"] = site_indices;
+            sub_ctx.options["allow_const"] = "0";
+            sub_ctx.options["allow_stateful_kv"] = "1";
+            if (!protect.empty()) sub_ctx.options["protect"] = protect;
+            GraphBlockBypassPass bypass_pass;
+            auto r = bypass_pass.run(draft, sub_ctx);
+            if (!r) return std::unexpected(r.error());
+        } else if (early_exit_layers > 0) {
+            bool has_sdpa = false;
+            for (OpId oid : draft.op_order) {
+                if (const OpNode* op = draft.get_op(oid); op && op->alive && op->op == "sdpa") { has_sdpa = true; break; }
+            }
+            int keep_sites = early_exit_layers * (has_sdpa ? 2 : 1);
+            AnalysisManager draft_am;
+            PassContext sub_ctx{ctx.weights, ctx.tti, ctx.workload, ctx.op_reg, draft_am, ctx.remarks, {}, false, ctx.pgo};
+            sub_ctx.options["early_exit_sites"] = std::to_string(keep_sites);
+            sub_ctx.options["allow_const"] = "0";
+            sub_ctx.options["allow_stateful_kv"] = "1";
+            if (!protect.empty()) sub_ctx.options["protect"] = protect;
+            GraphBlockBypassPass bypass_pass;
+            auto r = bypass_pass.run(draft, sub_ctx);
+            if (!r) return std::unexpected(r.error());
+        } else if (keep_ratio < 1.0) {
+            AnalysisManager draft_am;
+            PassContext sub_ctx{ctx.weights, ctx.tti, ctx.workload, ctx.op_reg, draft_am, ctx.remarks, {}, false, ctx.pgo};
+            sub_ctx.options["keep_ratio"] = std::to_string(keep_ratio);
+            sub_ctx.options["scope"] = scope;
+            sub_ctx.options["allow_const"] = "0";
+            sub_ctx.options["allow_stateful_kv"] = "1";
+            if (!protect.empty()) sub_ctx.options["protect"] = protect;
+            GraphBlockBypassPass bypass_pass;
+            auto r = bypass_pass.run(draft, sub_ctx);
+            if (!r) return std::unexpected(r.error());
+        }
+
+        // 2. Optional Cross-Layer KV Sharing inside draft
+        if (kv_share_stride >= 2) {
+            AnalysisManager draft_am;
+            PassContext sub_ctx{ctx.weights, ctx.tti, ctx.workload, ctx.op_reg, draft_am, ctx.remarks, {}, false, ctx.pgo};
+            sub_ctx.options["stride"] = std::to_string(kv_share_stride);
+            GraphKVSharePass kv_pass;
+            auto r = kv_pass.run(draft, sub_ctx);
+            if (!r) return std::unexpected(r.error());
+        }
+
+        // 3. Draft-Only Shortlist `lm_head` (bit-exact row slice/gather on w4/w8/linear/e8!)
+        int64_t applied_shortlist_vocab = 0;
+        std::string applied_shortlist_key;
+        if (lm_head_vocab > 0 && ctx.weights && !draft.output_ids.empty()) {
+            DefUseResult ddu = DefUseAnalysis::compute(draft, ctx.weights, ctx.tti, ctx.workload);
+            TensorId log_tid = draft.output_ids[0];
+            OpId lm_id = ddu.get_producer(log_tid);
+            OpNode* lm_op = draft.get_op(lm_id);
+            TensorNode* log_tn = draft.get_tensor(log_tid);
+            if (lm_op && lm_op->alive && log_tn && !log_tn->shape.empty() &&
+                (lm_op->op == "w4_linear" || lm_op->op == "w8_linear" || lm_op->op == "linear" || lm_op->op == "e8_linear")) {
+                const int64_t full_v = log_tn->shape.back();
+                const int64_t v_short = std::min(lm_head_vocab, full_v);
+                if (v_short > 0 && v_short < full_v) {
+                    // Optional explicit frequency-ranked shortlist_ids (`I32[v_short]`)
+                    std::vector<int32_t> row_ids;
+                    if (!shortlist_ids_key.empty()) {
+                        if (const WeightTensor* sl_wt = ctx.weights->find(shortlist_ids_key);
+                            sl_wt && sl_wt->dtype == KIRI_DTYPE_I32 && sl_wt->numel() >= v_short) {
+                            const auto* ip = reinterpret_cast<const int32_t*>(sl_wt->data.data());
+                            row_ids.assign(ip, ip + v_short);
+                            applied_shortlist_key = shortlist_ids_key;
+                        }
+                    }
+
+                    auto slice_rows = [&](const WeightTensor* wt) -> std::optional<WeightTensor> {
+                        if (!wt || wt->shape.empty() || wt->shape[0] != full_v) return std::nullopt;
+                        const size_t row_bytes = wt->data.size() / static_cast<size_t>(full_v);
+                        WeightTensor out;
+                        out.dtype = wt->dtype;
+                        out.shape = wt->shape;
+                        out.shape[0] = v_short;
+                        out.data.resize(static_cast<size_t>(v_short) * row_bytes);
+                        if (row_ids.empty()) {
+                            std::memcpy(out.data.data(), wt->data.data(), out.data.size());
+                        } else {
+                            for (int64_t r = 0; r < v_short; ++r) {
+                                int32_t src_r = std::clamp<int32_t>(row_ids[static_cast<size_t>(r)], 0, static_cast<int32_t>(full_v - 1));
+                                std::memcpy(
+                                    out.data.data() + static_cast<size_t>(r) * row_bytes,
+                                    wt->data.data() + static_cast<size_t>(src_r) * row_bytes,
+                                    row_bytes
+                                );
+                            }
+                        }
+                        return out;
+                    };
+
+                    bool all_ok = true;
+                    std::map<std::string, WeightTensor> new_slots;
+                    for (const auto& [slot, wkey] : lm_op->weights) {
+                        if (slot == "fwht_signs") continue;
+                        const WeightTensor* wt = ctx.weights->find(wkey);
+                        auto sl = slice_rows(wt);
+                        if (!sl) { all_ok = false; break; }
+                        new_slots[slot] = std::move(*sl);
+                    }
+                    if (all_ok && !new_slots.empty()) {
+                        for (auto& [slot, wt] : new_slots) {
+                            lm_op->weights[slot] = ctx.weights->add_unique("draft_lm_head." + slot, std::move(wt));
+                        }
+                        log_tn->shape.back() = v_short;
+                        if (!log_tn->sym_shape.empty()) log_tn->sym_shape.back() = std::to_string(v_short);
+                        log_tn->recompute_bytes();
+                        applied_shortlist_vocab = v_short;
+                    }
+                }
+            }
+        }
+
+        // 4. Lightweight DCE + static arena plan
+        run_local_dce(draft);
+        auto arena_res = draft.plan_arena(true);
+        if (!arena_res) return std::unexpected("graph-gen-draft arena plan failed: " + arena_res.error());
+        const size_t draft_ops = draft.live_op_count();
+        const int64_t extra_bytes = ctx.weights
+            ? static_cast<int64_t>(ctx.weights->total_bytes()) - static_cast<int64_t>(weights_bytes_before)
+            : 0;
+
+        mod.functions.push_back(std::move(draft));
+
+        // Record full speculative wiring in module pipeline metadata
+        if (!mod.pipeline.is_object()) mod.pipeline = make_json_object();
+        auto spec_obj = make_json_object();
+        json_set(spec_obj, "target_function", make_json_string(src_name));
+        if (!actual_verify_name.empty()) {
+            json_set(spec_obj, "verify_function", make_json_string(actual_verify_name));
+            json_set(spec_obj, "max_verify_tokens", make_json_int(max_verify_tokens));
+        }
+        json_set(spec_obj, "draft_function", make_json_string(draft_name));
+        json_set(spec_obj, "target_ops", make_json_int(static_cast<int64_t>(target_ops)));
+        json_set(spec_obj, "draft_ops", make_json_int(static_cast<int64_t>(draft_ops)));
+        json_set(spec_obj, "keep_ratio", make_json_double(keep_ratio));
+        json_set(spec_obj, "scope", make_json_string(scope));
+        if (early_exit_layers > 0) json_set(spec_obj, "early_exit_layers", make_json_int(early_exit_layers));
+        if (!keep_layers_opt.empty()) json_set(spec_obj, "keep_layers", make_json_string(keep_layers_opt));
+        if (applied_shortlist_vocab > 0) {
+            json_set(spec_obj, "draft_lm_head_vocab", make_json_int(applied_shortlist_vocab));
+            if (!applied_shortlist_key.empty()) {
+                json_set(spec_obj, "shortlist_ids_weight", make_json_string(applied_shortlist_key));
+            }
+        }
+        json_set(spec_obj, "extra_weight_bytes", make_json_int(extra_bytes));
+        json_set(mod.pipeline, "speculative", std::move(spec_obj));
+
+        ctx.remarks.push_back(PassRemark{
+            RemarkKind::Applied, "graph-gen-draft", draft_name, INVALID_ID, "speculative_draft",
+            "generated self-speculative draft '" + draft_name + "'" +
+                (actual_verify_name.empty() ? "" : (" + batched '" + actual_verify_name + "'")) +
+                " (" + std::to_string(target_ops) + " -> " + std::to_string(draft_ops) + " ops, +" +
+                std::to_string(extra_bytes) + " B weights)",
+            0.0, extra_bytes
+        });
+        return PreservedAnalyses::none();
+    }
+};
+
 } // namespace
 
 void register_vertical_passes(PassRegistry& pass_reg) {
@@ -1566,10 +2204,19 @@ void register_vertical_passes(PassRegistry& pass_reg) {
          "Conv1d PGO RD channel pruning, pointwise->linear lowering & FP16 weight packing", false, 2});
     pass_reg.register_function_pass<GraphBlockBypassPass>(
         {"graph-block-bypass", {"depth-bypass", "subblock-bypass"}, PassPhase::Structural,
-         "Graph IR direct Depth / Sub-block Bypass (zero / const) guided by PGO", false, 2});
+         "Graph IR direct Depth / Sub-block Bypass (all|attn|mlp, KV-cache safe) guided by PGO", false, 2});
     pass_reg.register_function_pass<GraphLoopFoldPass>(
         {"graph-loop-fold", {"loop-fold", "inter-layer-loop-fold"}, PassPhase::Structural,
          "Automatic isomorphic residual block detection, gauge alignment, and inter-layer weight loop folding", false, 2});
+    pass_reg.register_function_pass<GraphKVSharePass>(
+        {"graph-kv-share", {"kv-share", "cla-kv-share"}, PassPhase::Structural,
+         "Cross-Layer KV Sharing (CLA/YOCO Graph IR wiring) reusing donor K/V across attention layers", false, 2});
+    pass_reg.register_function_pass<GraphLMHeadOptPass>(
+        {"graph-lm-head-opt", {"lm-head-opt", "lm-head-svd"}, PassPhase::Structural,
+         "Large-vocab lm_head Gram-weighted SVD low-rank bottleneck factorization", false, 2});
+    pass_reg.register_module_pass<GraphGenDraftPass>(
+        {"graph-gen-draft", {"gen-draft", "speculative-draft"}, PassPhase::Structural,
+         "Zero-extra-byte Multi-Function self-speculative draft function generator", true, 2});
 }
 
 } // namespace kiri::compiler

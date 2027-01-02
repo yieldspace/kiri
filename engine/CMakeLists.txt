@@ -86,6 +86,7 @@ set(KIRI_OPTIMIZER_SOURCES
     src/kiri_pass_manager.cpp
     src/kiri_solver.cpp
     src/kiri_loop_align.cpp
+    src/kiri_intra_fold.cpp
     src/kiri_orchestrator.cpp
     src/passes/kiri_builtin_passes.cpp
     src/passes/kiri_quant_passes.cpp

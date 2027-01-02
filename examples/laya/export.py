@@ -48,9 +48,7 @@ class _TraceableModernBertLayer(nn.Module):
             seq_dim=-2,
         )
         self.mlp_norm = orig.mlp_norm
-        self.w_act = orig.mlp.w_act
-        self.w_gate = orig.mlp.w_gate
-        self.mlp_wo = orig.mlp.Wo
+        self.mlp = orig.mlp
 
     def forward(self, x: torch.Tensor, full_bias: torch.Tensor, slide_bias: torch.Tensor) -> torch.Tensor:
         h = self.attn_norm(x)
@@ -62,8 +60,7 @@ class _TraceableModernBertLayer(nn.Module):
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(1, -1, self.num_heads * self.head_dim)
         x = x + self.Wo(y)
-        mh = self.mlp_norm(x)
-        x = x + self.mlp_wo(F.gelu(self.w_act(mh)) * self.w_gate(mh))
+        x = x + self.mlp(self.mlp_norm(x))
         return x
 
 
@@ -164,9 +161,9 @@ def export_laya_bundle(
     activation_dtype: str = "f32",
     model_dir: Optional[Union[str, Path]] = None,
     tokenizer: Optional[LayaTokenizer] = None,
-    preferred_backend: str = "cpu",
+    preferred_backend: str = "auto",
 ) -> Dict[str, Any]:
-    """Export `LayaDecisionModel` to a v2 `kiri_graph.json` + `model.safetensors` bundle."""
+    """Export `LayaDecisionModel` to a `kiri_graph.json` + `model.safetensors` Graph IR bundle."""
     kr = import_kiri_runtime()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -273,7 +270,7 @@ def verify_laya_bundle(
     device: str = "auto",
     cases: Optional[Sequence[Tuple[str, Any, Mapping[str, Any]]]] = None,
 ) -> Dict[str, Any]:
-    """Verify exported Laya v2 bundle (`decide` + `act_score`) against PyTorch."""
+    """Verify exported Laya Graph IR bundle (`decide` + `act_score`) against PyTorch."""
     kr = import_kiri_runtime()
     cpu_m = model.to("cpu").eval()
     d = int(cpu_m.hidden_size)

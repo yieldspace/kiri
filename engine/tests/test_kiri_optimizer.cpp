@@ -1991,6 +1991,449 @@ void test_graph_loop_fold_cluster_non_adjacent_and_centroid() {
     CHECK(max_abs_diff(got, ref) < 0.2f);
 }
 
+// =========================================================================
+// Test 19: C++23 Zero-Distillation Intra-Layer Folding C ABI
+//          (Smooth-SwiGLU, Anchored Ridge, KV-Head Procrustes Fold,
+//           MLP Neuron Fold + Refit, Joint Gate+Up Gram-SVD)
+// =========================================================================
+void test_intra_layer_folding_c_abi() {
+    // 1. Smooth-SwiGLU gauge smoothing
+    {
+        constexpr int D_OUT = 16, D_FF = 64;
+        std::vector<float> rms(D_FF, 1.0f);
+        rms[0] = 40.0f;
+        rms[17] = 25.0f;
+        std::vector<float> wd(D_OUT * D_FF, 0.1f);
+        for (int i = 0; i < D_OUT; ++i) {
+            wd[i * D_FF + 0] = 0.005f;
+            wd[i * D_FF + 17] = 0.008f;
+        }
+        std::vector<float> scales(D_FF, 0.0f);
+        double sb = 0.0, sa = 0.0;
+        CHECK(kiri_opt_smooth_swiglu_gauge_f32(
+            rms.data(), wd.data(), D_OUT, D_FF, 0.5f, 32, 0.125f, 8.0f,
+            scales.data(), &sb, &sa
+        ) == 0);
+        CHECK(sb > 35.0);
+        CHECK(sa < sb * 0.35);
+        CHECK(scales[0] > 4.0f && scales[17] > 3.0f);
+    }
+
+    // 2. Tikhonov-anchored FP64 ridge solver (exact recovery on excited subspace + safe anchor on nullspace)
+    {
+        constexpr int N_IN = 8, N_OUT = 4, T = 32;
+        auto x_d = rand_vec(T * N_IN, 701);
+        auto w_true = rand_vec(N_OUT * N_IN, 702);
+        std::vector<double> w_init(N_OUT * N_IN, 0.0);
+        // Zero out column 7 of X so it's unexcited; anchor w_init[:, 7] = 1.25
+        for (int t = 0; t < T; ++t) x_d[t * N_IN + 7] = 0.0;
+        for (int o = 0; o < N_OUT; ++o) w_init[o * N_IN + 7] = 1.25;
+
+        std::vector<double> xtx(N_IN * N_IN, 0.0), ytx(N_OUT * N_IN, 0.0), w_out(N_OUT * N_IN, 0.0);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < N_IN; ++i) {
+                for (int j = 0; j < N_IN; ++j) xtx[i * N_IN + j] += x_d[t * N_IN + i] * x_d[t * N_IN + j];
+            }
+            for (int o = 0; o < N_OUT; ++o) {
+                double y = 0.0;
+                for (int j = 0; j < N_IN; ++j) y += w_true[o * N_IN + j] * x_d[t * N_IN + j];
+                for (int i = 0; i < N_IN; ++i) ytx[o * N_IN + i] += y * x_d[t * N_IN + i];
+            }
+        }
+        CHECK(kiri_opt_anchored_ridge_solve_f64(
+            xtx.data(), ytx.data(), w_init.data(), N_OUT, N_IN, 1e-6, w_out.data()
+        ) == 0);
+        for (int o = 0; o < N_OUT; ++o) {
+            for (int i = 0; i < 7; ++i) {
+                CHECK(std::abs(w_out[o * N_IN + i] - w_true[o * N_IN + i]) < 1e-3);
+            }
+            // Unexcited column must stay anchored at 1.25!
+            CHECK(std::abs(w_out[o * N_IN + 7] - 1.25) < 1e-9);
+        }
+    }
+
+    // 3. KV-head Procrustes folding: 4 KV -> 2 KV with orthogonal rotated twin heads (0,2) and (1,3)
+    {
+        constexpr int T = 48, NQ = 8, NKV = 4, KEEP_KV = 2, DH = 4, D_IN = 16, D_OUT = 16;
+        auto x_d = rand_vec(T * D_IN, 710);
+        auto wq_d = rand_vec(NQ * DH * D_IN, 711);
+        auto wk_d = rand_vec(NKV * DH * D_IN, 712);
+        auto wv_d = rand_vec(NKV * DH * D_IN, 713);
+        auto wo_d = rand_vec(D_OUT * NQ * DH, 714);
+        std::vector<float> wq(wq_d.begin(), wq_d.end()), wk(wk_d.begin(), wk_d.end()),
+                           wv(wv_d.begin(), wv_d.end()), wo(wo_d.begin(), wo_d.end());
+
+        // Construct exact 4x4 orthogonal rotation R (2x2 Givens blocks)
+        double th1 = 0.7, th2 = -1.1;
+        float R[16] = {
+            float(std::cos(th1)), float(-std::sin(th1)), 0.0f, 0.0f,
+            float(std::sin(th1)), float(std::cos(th1)),  0.0f, 0.0f,
+            0.0f, 0.0f, float(std::cos(th2)), float(-std::sin(th2)),
+            0.0f, 0.0f, float(std::sin(th2)), float(std::cos(th2)),
+        };
+        // Set head 2 = (K0, R @ V0), head 3 = (K1, R @ V1)
+        const size_t hw = DH * D_IN;
+        for (int src = 0; src < 2; ++src) {
+            int dst = src + 2;
+            std::copy_n(wk.data() + src * hw, hw, wk.data() + dst * hw);
+            for (int r = 0; r < DH; ++r) {
+                for (int c = 0; c < D_IN; ++c) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < DH; ++k) acc += R[r * DH + k] * wv[src * hw + k * D_IN + c];
+                    wv[dst * hw + r * D_IN + c] = acc;
+                }
+            }
+        }
+        // Compute K_act, V_act [T, NKV, DH]
+        std::vector<float> k_act(T * NKV * DH, 0.0f), v_act(T * NKV * DH, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < NKV; ++h) {
+                for (int r = 0; r < DH; ++r) {
+                    double sk = 0.0, sv = 0.0;
+                    for (int c = 0; c < D_IN; ++c) {
+                        sk += wk[h * hw + r * D_IN + c] * x_d[t * D_IN + c];
+                        sv += wv[h * hw + r * D_IN + c] * x_d[t * D_IN + c];
+                    }
+                    k_act[(t * NKV + h) * DH + r] = float(sk);
+                    v_act[(t * NKV + h) * DH + r] = float(sv);
+                }
+            }
+        }
+
+        std::vector<float> owq(wq.size()), owk(KEEP_KV * hw), owv(KEEP_KV * hw), owo(wo.size());
+        std::vector<int32_t> clusters(NKV, -1);
+        double mean_sim = 0.0;
+        CHECK(kiri_opt_fold_kv_heads_f32(
+            k_act.data(), v_act.data(), T,
+            wq.data(), nullptr, wk.data(), nullptr, wv.data(), nullptr, wo.data(),
+            NQ, NKV, KEEP_KV, DH, D_IN, D_OUT, 0.5f, 0.5f, 1,
+            owq.data(), nullptr, owk.data(), nullptr, owv.data(), nullptr, owo.data(),
+            clusters.data(), &mean_sim
+        ) == 0);
+        CHECK(mean_sim > 0.9999);
+        CHECK(clusters[0] == 0 && clusters[1] == 2 && clusters[2] == 1 && clusters[3] == 3);
+        // Verify merged V head 0 equals original V head 0 (since R^T @ (R @ V0) = V0)!
+        for (size_t i = 0; i < hw; ++i) {
+            CHECK(std::abs(owv[i] - wv[i]) < 1e-4f);
+            CHECK(std::abs(owk[i] - wk[i]) < 1e-4f);
+        }
+    }
+
+    // 4. MLP neuron folding + anchored ridge refit beats plain pruning
+    {
+        constexpr int T = 64, D_IN = 16, D_FF = 32, D_OUT = 16, KEEP_K = 20;
+        auto act_d = rand_vec(T * D_FF, 720);
+        auto wg_d = rand_vec(D_FF * D_IN, 721);
+        auto wu_d = rand_vec(D_FF * D_IN, 722);
+        auto wd_d = rand_vec(D_OUT * D_FF, 723);
+        std::vector<float> act(act_d.begin(), act_d.end()), wg(wg_d.begin(), wg_d.end()),
+                           wu(wu_d.begin(), wu_d.end()), wd(wd_d.begin(), wd_d.end());
+        // Make last 6 neurons correlated with first 6 neurons so folding recovers them!
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < 6; ++k) act[t * D_FF + (D_FF - 6 + k)] = 0.9f * act[t * D_FF + k];
+        }
+
+        std::vector<float> g1(KEEP_K * D_IN), u1(KEEP_K * D_IN), d1(D_OUT * KEEP_K);
+        std::vector<float> g2(KEEP_K * D_IN), u2(KEEP_K * D_IN), d2(D_OUT * KEEP_K);
+        std::vector<int32_t> k1(KEEP_K), k2(KEEP_K);
+        int32_t m1 = 0, m2 = 0;
+        CHECK(kiri_opt_fold_mlp_neurons_f32(
+            act.data(), T, wg.data(), nullptr, wu.data(), nullptr, wd.data(),
+            D_IN, D_FF, D_OUT, KEEP_K, 0, 0.25f, 0, 1e-2,
+            g1.data(), nullptr, u1.data(), nullptr, d1.data(), k1.data(), &m1
+        ) == 0);
+        CHECK(kiri_opt_fold_mlp_neurons_f32(
+            act.data(), T, wg.data(), nullptr, wu.data(), nullptr, wd.data(),
+            D_IN, D_FF, D_OUT, KEEP_K, 1, 0.25f, 1, 1e-2,
+            g2.data(), nullptr, u2.data(), nullptr, d2.data(), k2.data(), &m2
+        ) == 0);
+        CHECK(m2 >= 1);
+
+        double mse_plain = 0.0, mse_fold = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int o = 0; o < D_OUT; ++o) {
+                double y_ref = 0.0, y1 = 0.0, y2 = 0.0;
+                for (int k = 0; k < D_FF; ++k) y_ref += wd[o * D_FF + k] * act[t * D_FF + k];
+                for (int k = 0; k < KEEP_K; ++k) {
+                    y1 += d1[o * KEEP_K + k] * act[t * D_FF + k1[k]];
+                    y2 += d2[o * KEEP_K + k] * act[t * D_FF + k2[k]];
+                }
+                mse_plain += (y1 - y_ref) * (y1 - y_ref);
+                mse_fold += (y2 - y_ref) * (y2 - y_ref);
+            }
+        }
+        CHECK(mse_fold < mse_plain * 0.5);
+    }
+
+    // 5. Gram-weighted Joint `[W_gate; W_up]` SVD recovers exact low-rank product
+    {
+        constexpr int D_IN = 16, D_FF = 24, R = 6;
+        auto v_true = rand_vec(R * D_IN, 730);
+        auto ug_true = rand_vec(D_FF * R, 731);
+        auto uu_true = rand_vec(D_FF * R, 732);
+        std::vector<float> wg(D_FF * D_IN, 0.0f), wu(D_FF * D_IN, 0.0f);
+        for (int i = 0; i < D_FF; ++i) {
+            for (int j = 0; j < D_IN; ++j) {
+                double sg = 0.0, su = 0.0;
+                for (int r = 0; r < R; ++r) {
+                    sg += ug_true[i * R + r] * v_true[r * D_IN + j];
+                    su += uu_true[i * R + r] * v_true[r * D_IN + j];
+                }
+                wg[i * D_IN + j] = float(sg);
+                wu[i * D_IN + j] = float(su);
+            }
+        }
+        // Random SPD Gram matrix G = X^T X
+        auto x_d = rand_vec(64 * D_IN, 733);
+        std::vector<double> G(D_IN * D_IN, 0.0);
+        for (int t = 0; t < 64; ++t) {
+            for (int i = 0; i < D_IN; ++i) {
+                for (int j = 0; j < D_IN; ++j) G[i * D_IN + j] += x_d[t * D_IN + i] * x_d[t * D_IN + j] / 64.0;
+            }
+        }
+        std::vector<float> ov(R * D_IN), oug(D_FF * R), ouu(D_FF * R);
+        CHECK(kiri_opt_factorize_joint_gated_mlp_f32(
+            wg.data(), wu.data(), G.data(), D_FF, D_IN, R, 1e-4,
+            ov.data(), oug.data(), ouu.data()
+        ) == 0);
+        float max_err = 0.0f;
+        for (int i = 0; i < D_FF; ++i) {
+            for (int j = 0; j < D_IN; ++j) {
+                float rg = 0.0f, ru = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    rg += oug[i * R + r] * ov[r * D_IN + j];
+                    ru += ouu[i * R + r] * ov[r * D_IN + j];
+                }
+                max_err = std::max(max_err, std::abs(rg - wg[i * D_IN + j]));
+                max_err = std::max(max_err, std::abs(ru - wu[i * D_IN + j]));
+            }
+        }
+        CHECK(max_err < 1e-4f);
+    }
+}
+
+// =========================================================================
+// Test 20: LLM Structural Acceleration Passes (Quantized Horizontal Fuse,
+//          Unit RMSNorm Strip, Sub-Block Skip, CLA KV-Share, lm_head SVD,
+//          Zero-Byte Multi-Function Self-Speculative Draft)
+// =========================================================================
+void test_llm_structural_accel_passes() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::global();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{1, OptObjective::Latency};
+
+    // 20a. Unit RMSNorm stripping + bit-exact W4 horizontal linear fusion + Runtime parity
+    {
+        constexpr int D = 32;
+        WeightStore ws;
+        add_f32_weight(ws, "norm.weight", std::vector<double>(D, 1.0), {D});
+        add_f32_weight(ws, "blk.q_proj.weight", rand_vec(D * D, 801), {D, D});
+        add_f32_weight(ws, "blk.k_proj.weight", rand_vec(D * D, 802), {D, D});
+        add_f32_weight(ws, "blk.v_proj.weight", rand_vec(D * D, 803), {D, D});
+
+        IRModule mod; mod.version = 2; mod.name = "w4_hfuse"; mod.default_function = "main"; mod.weights = ws;
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {1, 2, D});
+        TensorId xn = add_f32_tensor(fn, "xn", {1, 2, D});
+        TensorId q = add_f32_tensor(fn, "q", {1, 2, D});
+        TensorId k = add_f32_tensor(fn, "k", {1, 2, D});
+        TensorId v = add_f32_tensor(fn, "v", {1, 2, D});
+        TensorId qk = add_f32_tensor(fn, "qk", {1, 2, D});
+        TensorId y = add_f32_tensor(fn, "y", {1, 2, D});
+        fn.input_ids = {x}; fn.output_ids = {y};
+        OpNode rn; rn.op = "rms_norm"; rn.inputs = {x}; rn.outputs = {xn}; rn.weights["weight"] = "norm.weight";
+        json_set(rn.attrs, "eps", make_json_double(1e-5));
+        OpNode oq; oq.op = "linear"; oq.inputs = {xn}; oq.outputs = {q}; oq.weights["weight"] = "blk.q_proj.weight";
+        OpNode ok; ok.op = "linear"; ok.inputs = {xn}; ok.outputs = {k}; ok.weights["weight"] = "blk.k_proj.weight";
+        OpNode ov; ov.op = "linear"; ov.inputs = {xn}; ov.outputs = {v}; ov.weights["weight"] = "blk.v_proj.weight";
+        OpNode a1; a1.op = "add"; a1.inputs = {q, k}; a1.outputs = {qk};
+        OpNode a2; a2.op = "add"; a2.inputs = {qk, v}; a2.outputs = {y};
+        fn.append_op(rn); fn.append_op(oq); fn.append_op(ok); fn.append_op(ov); fn.append_op(a1); fn.append_op(a2);
+        mod.functions = {fn};
+
+        // Quantize to W4 FIRST (simulating PyTorch Recipe.quantize export), then run fuse-norm-linear + horizontal-linear-fuse!
+        auto qpipe = pass_reg.parse_pipeline("graph-quantize<mode=4bit;group_size=32;min_elements=64>,arena-plan");
+        CHECK(qpipe.has_value());
+        CHECK(qpipe->run(mod, tti, wl, true, op_reg).has_value());
+
+        auto xd = rand_vec(2 * D, 805);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {1, 2, D}, "y");
+
+        auto fpipe = pass_reg.parse_pipeline("fuse-norm-linear,horizontal-linear-fuse<force=1>,weight-dedup,arena-plan");
+        CHECK(fpipe.has_value());
+        auto frep = fpipe->run(mod, tti, wl, true, op_reg);
+        CHECK(frep.has_value() && frep->verified);
+
+        int n_w4 = 0;
+        bool norm_stripped = false;
+        for (OpId oid : mod.functions[0].op_order) {
+            const auto* op = mod.functions[0].get_op(oid);
+            if (!op || !op->alive) continue;
+            if (op->op == "w4_linear") ++n_w4;
+            if (op->op == "rms_norm" && !op->weights.contains("weight")) norm_stripped = true;
+        }
+        CHECK(n_w4 == 1); // 3 w4_linear siblings fused into 1!
+        CHECK(norm_stripped);
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {1, 2, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-5f);
+    }
+
+    // 20b. graph-lm-head-opt (exact rank-8 recovery + runtime parity)
+    {
+        constexpr int V = 64, D = 16, R = 8;
+        auto v_t = rand_vec(R * D, 810);
+        auto u_t = rand_vec(V * R, 811);
+        std::vector<double> w_lm(V * D, 0.0);
+        for (int i = 0; i < V; ++i)
+            for (int j = 0; j < D; ++j)
+                for (int r = 0; r < R; ++r)
+                    w_lm[i * D + j] += u_t[i * R + r] * v_t[r * D + j];
+        WeightStore ws;
+        add_f32_weight(ws, "lm_head.weight", w_lm, {V, D});
+        IRModule mod; mod.version = 2; mod.name = "lm_svd"; mod.default_function = "main"; mod.weights = ws;
+        IRFunction fn; fn.name = "main";
+        TensorId x = add_f32_tensor(fn, "x", {1, 2, D});
+        TensorId y = add_f32_tensor(fn, "y", {1, 2, V});
+        fn.input_ids = {x}; fn.output_ids = {y};
+        OpNode o; o.op = "linear"; o.inputs = {x}; o.outputs = {y}; o.weights["weight"] = "lm_head.weight";
+        fn.append_op(o);
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+
+        auto xd = rand_vec(2 * D, 812);
+        std::vector<float> xf(xd.begin(), xd.end());
+        auto ref = run_session(mod, "x", xf, {1, 2, D}, "y");
+
+        auto pipe = pass_reg.parse_pipeline("graph-lm-head-opt<rank=8;min_vocab=32>,weight-dedup,arena-plan");
+        CHECK(pipe.has_value());
+        CHECK(pipe->run(mod, tti, wl, true, op_reg).has_value());
+        CHECK(mod.functions[0].live_op_count() == 2); // proj_in + proj_out
+        uint64_t allocs = 999;
+        auto got = run_session(mod, "x", xf, {1, 2, D}, "y", &allocs);
+        CHECK(allocs == 0);
+        CHECK(max_abs_diff(ref, got) < 1e-4f);
+    }
+
+    // 20c. Sub-block skip (scope=attn) + CLA graph-kv-share + Zero-byte graph-gen-draft
+    {
+        constexpr int D = 16, H = 2, DH = 8, T = 2;
+        WeightStore ws;
+        IRModule mod; mod.version = 2; mod.name = "llm_accel"; mod.default_function = "decode";
+        IRFunction fn; fn.name = "decode";
+        TensorId cur = add_f32_tensor(fn, "x", {1, T, D});
+        fn.input_ids = {cur};
+
+        auto add_layer = [&](TensorId xin, int idx) -> TensorId {
+            std::string p = "l" + std::to_string(idx);
+            std::string wq = add_f32_weight(ws, p + ".q", rand_vec(D * D, 820 + idx * 10), {D, D});
+            std::string wk = add_f32_weight(ws, p + ".k", rand_vec(D * D, 821 + idx * 10), {D, D});
+            std::string wv = add_f32_weight(ws, p + ".v", rand_vec(D * D, 822 + idx * 10), {D, D});
+            std::string wo = add_f32_weight(ws, p + ".o", rand_vec(D * D, 823 + idx * 10), {D, D});
+            std::string wm1 = add_f32_weight(ws, p + ".m1", rand_vec(2 * D * D, 824 + idx * 10), {2 * D, D});
+            std::string wm2 = add_f32_weight(ws, p + ".m2", rand_vec(D * 2 * D, 825 + idx * 10), {D, 2 * D});
+
+            TensorId q = add_f32_tensor(fn, p + "_q", {1, T, D});
+            TensorId k = add_f32_tensor(fn, p + "_k", {1, T, D});
+            TensorId v = add_f32_tensor(fn, p + "_v", {1, T, D});
+            TensorId q4 = add_f32_tensor(fn, p + "_q4", {1, H, T, DH});
+            TensorId k4 = add_f32_tensor(fn, p + "_k4", {1, H, T, DH});
+            TensorId v4 = add_f32_tensor(fn, p + "_v4", {1, H, T, DH});
+            TensorId sd = add_f32_tensor(fn, p + "_sd", {1, H, T, DH});
+            TensorId sd3 = add_f32_tensor(fn, p + "_sd3", {1, T, D});
+            TensorId ao = add_f32_tensor(fn, p + "_ao", {1, T, D});
+            TensorId h1 = add_f32_tensor(fn, p + "_h1", {1, T, D});
+
+            OpNode oq; oq.op = "linear"; oq.inputs = {xin}; oq.outputs = {q}; oq.weights["weight"] = wq;
+            OpNode ok; ok.op = "linear"; ok.inputs = {xin}; ok.outputs = {k}; ok.weights["weight"] = wk;
+            OpNode ov; ov.op = "linear"; ov.inputs = {xin}; ov.outputs = {v}; ov.weights["weight"] = wv;
+            OpNode rq; rq.op = "reshape"; rq.inputs = {q}; rq.outputs = {q4};
+            OpNode rk; rk.op = "reshape"; rk.inputs = {k}; rk.outputs = {k4};
+            OpNode rv; rv.op = "reshape"; rv.inputs = {v}; rv.outputs = {v4};
+            OpNode sdp; sdp.op = "sdpa"; sdp.inputs = {q4, k4, v4}; sdp.outputs = {sd};
+            json_set(sdp.attrs, "causal", make_json_bool(true));
+            OpNode rs; rs.op = "reshape"; rs.inputs = {sd}; rs.outputs = {sd3};
+            OpNode oo; oo.op = "linear"; oo.inputs = {sd3}; oo.outputs = {ao}; oo.weights["weight"] = wo;
+            OpNode ra; ra.op = "add"; ra.inputs = {xin, ao}; ra.outputs = {h1};
+            fn.append_op(oq); fn.append_op(ok); fn.append_op(ov);
+            fn.append_op(rq); fn.append_op(rk); fn.append_op(rv);
+            fn.append_op(sdp); fn.append_op(rs); fn.append_op(oo); fn.append_op(ra);
+
+            TensorId u1 = add_f32_tensor(fn, p + "_u1", {1, T, 2 * D});
+            TensorId u2 = add_f32_tensor(fn, p + "_u2", {1, T, 2 * D});
+            TensorId u3 = add_f32_tensor(fn, p + "_u3", {1, T, D});
+            TensorId y = add_f32_tensor(fn, p + "_y", {1, T, D});
+            OpNode m1; m1.op = "linear"; m1.inputs = {h1}; m1.outputs = {u1}; m1.weights["weight"] = wm1;
+            OpNode act; act.op = "silu"; act.inputs = {u1}; act.outputs = {u2};
+            OpNode m2; m2.op = "linear"; m2.inputs = {u2}; m2.outputs = {u3}; m2.weights["weight"] = wm2;
+            OpNode rm; rm.op = "add"; rm.inputs = {h1, u3}; rm.outputs = {y};
+            fn.append_op(m1); fn.append_op(act); fn.append_op(m2); fn.append_op(rm);
+            return y;
+        };
+
+        for (int i = 0; i < 4; ++i) cur = add_layer(cur, i);
+        fn.output_ids = {cur};
+        CHECK(fn.plan_arena(true).has_value());
+        mod.functions = {fn};
+        mod.weights = ws;
+
+        // 1. Test CLA graph-kv-share<stride=2> on a copy: removes 2 layers' k_proj & v_proj!
+        {
+            IRModule m_kv = mod;
+            size_t ops_before = m_kv.functions[0].live_op_count();
+            auto p_kv = pass_reg.parse_pipeline("graph-kv-share<stride=2>,dce,weight-dedup,arena-plan");
+            CHECK(p_kv.has_value());
+            auto r_kv = p_kv->run(m_kv, tti, wl, true, op_reg);
+            CHECK(r_kv.has_value() && r_kv->verified);
+            CHECK(m_kv.functions[0].live_op_count() < ops_before);
+            CHECK(m_kv.weights->tensors.size() == mod.weights->tensors.size() - 4); // 2 layers * (k + v) dropped!
+        }
+
+        // 2. Test scope=attn selective bypass: removes attention sub-blocks while keeping all 4 MLPs!
+        {
+            IRModule m_at = mod;
+            auto p_at = pass_reg.parse_pipeline("graph-block-bypass<keep_ratio=0.5;scope=attn>,dce,arena-plan");
+            CHECK(p_at.has_value());
+            auto r_at = p_at->run(m_at, tti, wl, true, op_reg);
+            CHECK(r_at.has_value() && r_at->verified);
+            int n_sdpa = 0, n_silu = 0;
+            for (OpId oid : m_at.functions[0].op_order) {
+                const auto* op = m_at.functions[0].get_op(oid);
+                if (!op || !op->alive) continue;
+                if (op->op == "sdpa") ++n_sdpa;
+                if (op->op == "silu") ++n_silu;
+            }
+            CHECK(n_sdpa == 2); // 2 of 4 attention sub-blocks skipped!
+            CHECK(n_silu == 4); // All 4 MLPs kept untouched!
+        }
+
+        // 3. Test zero-extra-byte graph-gen-draft<keep_ratio=0.5;kv_share_stride=2>
+        {
+            IRModule m_dr = mod;
+            const size_t bytes_before = m_dr.weights->total_bytes();
+            const size_t ops_target = m_dr.functions[0].live_op_count();
+            auto p_dr = pass_reg.parse_pipeline("graph-gen-draft<keep_ratio=0.5;scope=all;kv_share_stride=2>");
+            CHECK(p_dr.has_value());
+            auto r_dr = p_dr->run(m_dr, tti, wl, true, op_reg);
+            CHECK(r_dr.has_value() && r_dr->verified);
+            CHECK(m_dr.functions.size() == 2);
+            const auto* dfn = m_dr.find_function("draft_decode");
+            CHECK(dfn != nullptr);
+            CHECK(dfn->live_op_count() < ops_target);
+            CHECK(m_dr.weights->total_bytes() == bytes_before); // STRICTLY +0 EXTRA WEIGHT BYTES!
+            CHECK(m_dr.pipeline.find("speculative") != nullptr);
+            CHECK(m_dr.pipeline.find("speculative")->get_string("draft_function") == "draft_decode");
+            CHECK(m_dr.pipeline.find("speculative")->get_int("extra_weight_bytes", -1) == 0);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2012,6 +2455,8 @@ int main() {
     RUN_TEST(test_loop_align_graph_loop_fold_and_solver_swap);
     RUN_TEST(test_graph_quantize_trellis_parity);
     RUN_TEST(test_graph_loop_fold_cluster_non_adjacent_and_centroid);
+    RUN_TEST(test_intra_layer_folding_c_abi);
+    RUN_TEST(test_llm_structural_accel_passes);
     std::cout << "\nALL " << g_passed << " KIRI C++23 OPTIMIZER TESTS PASSED!\n";
     return 0;
 }

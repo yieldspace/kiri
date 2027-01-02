@@ -60,8 +60,8 @@ See [cli_reference.md](./references/cli_reference.md) for every subcommand optio
 
 | Goal | Primary CLI Flags | Primary `kiri.Recipe` / SDK Levers |
 |---|---|---|
-| Shrink model size | `--precision`, `--embedding-precision`, `--size-budget`, `--scale-format compact`, `--fold-loops`, `--entropy-weight` | `default="1bit".."3bit"` (Col-Trellis for `nn.Linear`, E8 for embeddings), `zipf_4_1`..`zipf_2.5_1.5`, `budget_like_mode` / `budget_bpw` / `budget_bytes`, `scale_quant="uint8_row"`, `ecvq_lambda=...`, `.cross_residual(...)`, `.fold_loops(...)` (inter-layer full-block & `.mlp` sub-block loop sharing to break below 1 bpw) |
-| Reduce latency / compute | `--goal speed`, `--merge-parallel-linears`, `--conv1x1-to-linear`, `--keep-mlp-width`, `--keep-conv-channels`, `--drop-redundant-blocks`, `--auto-fp16`, `--batch-size` | Col-Trellis (`1bit`–`3bit`) uses hardware GEMM on CUDA/Metal for `M >= 16`; prefer `e8-1bit`..`e8-3bit` when `M=1` GEMV latency dominates; C++23 `SharedFwhtPass` hoists FWHT across sibling `e8_linear` and `trellis_linear` ops; `4bit`/`8bit` for fast integer decode; `.fold_loops(..., full_rank_only=False)` cuts dense matmuls via low-rank late blocks |
+| Shrink model size | `--precision`, `--embedding-precision`, `--size-budget`, `--scale-format compact`, `--fold-loops`, `--entropy-weight` | `default="1bit".."3bit"` (Col-Trellis for `nn.Linear`, E8 for embeddings), `zipf_4_1`..`zipf_2.5_1.5`, `budget_like_mode` / `budget_bpw` / `budget_bytes`, `scale_quant="uint8_row"`, `ecvq_lambda=...`, `.cross_residual(...)`, `.fold_loops(...)` (inter-layer full-block & `.mlp` sub-block loop sharing), `.fold_kv_heads(...)` / `.fold_mlp_neurons(...)` / `.factorize_mlp_inputs(...)` (C++23 zero-distillation intra-layer folding) |
+| Reduce latency / compute | `--goal speed`, `--merge-parallel-linears`, `--conv1x1-to-linear`, `--keep-mlp-width`, `--keep-conv-channels`, `--drop-redundant-blocks`, `--keep-block-ratio`, `--bypass-scope`, `--share-kv-stride`, `--lm-head-rank`, `--generate-draft`, `--auto-fp16`, `--batch-size` | Col-Trellis (`1bit`–`3bit`) uses hardware GEMM on CUDA/Metal for `M >= 16`; prefer `e8-1bit`..`e8-3bit` when `M=1` GEMV latency dominates; `fuse-norm-linear` + quantized `horizontal-linear-fuse` (`w4`/`w8`/`e8`/`trellis`) cut QKV/Gate+Up launches with zero accuracy loss; `.absorb_rms_norms()`, `.fold_kv_heads(...)`, `.fold_mlp_neurons(...)`, `.factorize_lm_head(...)`; `--bypass-scope attn` skips Attention sub-blocks; `--share-kv-stride 2` enables CLA cross-layer KV sharing; `--generate-draft` adds a zero-extra-byte self-speculative `draft_decode` function |
 | Preserve accuracy at low bits | `--calibration-data`, `--layer-rules`, `--protect`, `--group-size 64`, `--low-rank-residual`, `--effort max` | `budget_like_mode=...` + `fisher_fn=...` (`kl_gn` 2D sensitivity-driven mixed-rate allocation), `.fold_loops(..., full_rank_only=True, allow_subblock_loops=True)` (reclaims late-layer budget via lossless-aligned loops to upgrade high-Fisher early layers), `asymmetric_blocks=...` (lockstep teacher/student OBQ), `refine_trellis_codes(...)`, selective `lrq_rank`, `calibrate=...`, `.polish(...)` |
 | Minimize peak runtime memory | `--scale-format compact`, `-O Os` / `-O Oz`, tight `max_dims`, `--target` | Deduplicated shared weights, `kiri.physical_size_breakdown(...)` |
 
@@ -110,6 +110,13 @@ import kiri
 
 recipe = (
     kiri.Recipe(model, name="my-model")
+    # Optional: C++23 zero-distillation structural & lossless pre-quantization passes
+    # .absorb_rms_norms()                                   # lossless RMSNorm gamma absorption into QKV / Gate+Up
+    # .fold_kv_heads(calib_fn, keep_kv_heads=4, align_v_procrustes=True, refit_o_proj=True)
+    # .fold_mlp_neurons(calib_fn, keep_ratio=0.75, merge_similar=True, refit_down_proj=True)
+    # .factorize_mlp_inputs(calib_fn, rank_ratio=0.65)
+    # .factorize_lm_head(calib_fn, rank_ratio=0.5)          # Gram-weighted SVD bottleneck for large-vocab lm_head
+    # .smooth_mlp_gauge(calib_fn, alpha=0.5, group_size=64) # lossless FP32; best for unrotated W4/W8
     .quantize(
         default="1.5bit",  # Col-Trellis default for nn.Linear (e8-1.5bit for explicit E8)
         rules={

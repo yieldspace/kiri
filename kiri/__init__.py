@@ -1,4 +1,4 @@
-"""KIRI v0.10 — C++23 Graph IR Optimizer (`kiri.optimizer`) & Fused Runtime (`kiri.runtime`).
+"""KIRI v0.11 — C++23 Graph IR Optimizer (`kiri.optimizer`) & Fused Runtime (`kiri.runtime`).
 
 Top-level attributes are loaded lazily (PEP 562) so production code doing
 `from kiri.runtime import Session` NEVER imports offline optimizer modules.
@@ -9,7 +9,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, Tuple
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 _LAZY_SUBMODULES = frozenset({"runtime", "optimizer", "kernels"})
 
@@ -67,6 +67,16 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "allocate_hybrid_loop_rates": ("kiri.loop_fold", "allocate_hybrid_loop_rates"),
     "quantize_blocks_hybrid_asymmetric": ("kiri.loop_fold", "quantize_blocks_hybrid_asymmetric"),
     "fold_blocks_hybrid": ("kiri.loop_fold", "fold_blocks_hybrid"),
+    # Intra-Layer Structural Folding & Gauge Smoothing (`kiri.intra_fold`)
+    "SmoothSwiGLUReport": ("kiri.intra_fold", "SmoothSwiGLUReport"),
+    "KVHeadFoldReport": ("kiri.intra_fold", "KVHeadFoldReport"),
+    "NeuronFoldReport": ("kiri.intra_fold", "NeuronFoldReport"),
+    "JointGatedMLP": ("kiri.intra_fold", "JointGatedMLP"),
+    "JointMLPInputReport": ("kiri.intra_fold", "JointMLPInputReport"),
+    "smooth_swiglu_gauge": ("kiri.intra_fold", "smooth_swiglu_gauge"),
+    "fold_kv_heads": ("kiri.intra_fold", "fold_kv_heads"),
+    "fold_mlp_neurons": ("kiri.intra_fold", "fold_mlp_neurons"),
+    "factorize_joint_gated_mlp": ("kiri.intra_fold", "factorize_joint_gated_mlp"),
     # C++23 Optimizer & Frontend API
     "KiriOptimizer": ("kiri.optimizer", "KiriOptimizer"),
     "collect_graph_pgo": ("kiri.optimizer", "collect_graph_pgo"),
@@ -148,6 +158,17 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "composite_kd_loss": ("kiri.polish", "composite_kd_loss"),
     "enable_qat_ste": ("kiri.polish", "enable_qat_ste"),
     "finalize_qat_ste": ("kiri.polish", "finalize_qat_ste"),
+    # Lossless RMSNorm Absorption & lm_head Bottleneck Factorization (C++23 Core)
+    "AbsorbRMSNormReport": ("kiri.intra_fold", "AbsorbRMSNormReport"),
+    "BottleneckLinear": ("kiri.intra_fold", "BottleneckLinear"),
+    "LMHeadFactorizeReport": ("kiri.intra_fold", "LMHeadFactorizeReport"),
+    "absorb_rms_norms": ("kiri.intra_fold", "absorb_rms_norms"),
+    "factorize_lm_head": ("kiri.intra_fold", "factorize_lm_head"),
+    # Self-Speculative Calibration & Shortlist
+    "select_draft_layers": ("kiri.speculative", "select_draft_layers"),
+    "build_frequency_shortlist": ("kiri.speculative", "build_frequency_shortlist"),
+    "inject_shortlist_into_bundle": ("kiri.speculative", "inject_shortlist_into_bundle"),
+    "polish_draft_final_norm": ("kiri.speculative", "polish_draft_final_norm"),
 }
 
 

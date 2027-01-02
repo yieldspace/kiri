@@ -247,6 +247,111 @@ KIRI_OPT_API int kiri_opt_align_gated_mlp_f32(
     double* out_w_cos_after
 );
 
+/* Zero-distillation intra-layer structural folding & gauge kernels (`kiri_intra_fold.cpp`). */
+KIRI_OPT_API int kiri_opt_smooth_swiglu_gauge_f32(
+    const float* rms_in,
+    const float* w_down,
+    int d_out,
+    int d_ff,
+    float alpha,
+    int group_size,
+    float clamp_min,
+    float clamp_max,
+    float* out_scales,
+    double* out_spike_before,
+    double* out_spike_after
+);
+
+KIRI_OPT_API int kiri_opt_anchored_ridge_solve_f64(
+    const double* xtx,
+    const double* ytx,
+    const double* w_init,
+    int n_out,
+    int n_in,
+    double damp_rel,
+    double* out_w
+);
+
+KIRI_OPT_API int kiri_opt_fold_kv_heads_f32(
+    const float* k_act,
+    const float* v_act,
+    int T,
+    const float* w_q,
+    const float* b_q,
+    const float* w_k,
+    const float* b_k,
+    const float* w_v,
+    const float* b_v,
+    const float* w_o,
+    int n_q,
+    int n_kv,
+    int keep_kv,
+    int dh,
+    int d_in,
+    int d_out,
+    float k_weight,
+    float v_weight,
+    int align_v_procrustes,
+    float* out_w_q,
+    float* out_b_q,
+    float* out_w_k,
+    float* out_b_k,
+    float* out_w_v,
+    float* out_b_v,
+    float* out_w_o,
+    int32_t* out_clusters,
+    double* out_mean_sim
+);
+
+KIRI_OPT_API int kiri_opt_fold_mlp_neurons_f32(
+    const float* act,
+    int T,
+    const float* w_gate,
+    const float* b_gate,
+    const float* w_up,
+    const float* b_up,
+    const float* w_down,
+    int d_in,
+    int d_ff,
+    int d_out,
+    int keep_k,
+    int merge_similar,
+    float merge_min_cosine,
+    int refit_down_proj,
+    double damp_rel,
+    float* out_w_gate,
+    float* out_b_gate,
+    float* out_w_up,
+    float* out_b_up,
+    float* out_w_down,
+    int32_t* out_keep_idx,
+    int32_t* out_merged_count
+);
+
+KIRI_OPT_API int kiri_opt_factorize_joint_gated_mlp_f32(
+    const float* w_gate,
+    const float* w_up,
+    const double* gram_in,
+    int d_ff,
+    int d_in,
+    int rank,
+    double damp_rel,
+    float* out_v,
+    float* out_u_gate,
+    float* out_u_up
+);
+
+KIRI_OPT_API int kiri_opt_factorize_linear_gram_svd_f32(
+    const float* weight,
+    const double* gram_in,
+    int d_out,
+    int d_in,
+    int rank,
+    double damp_rel,
+    float* out_v,
+    float* out_u
+);
+
 /* Profile-Guided Optimization (PGO) statistics attachment */
 KIRI_OPT_API int kiri_opt_load_pgo_file(
     KiriOptimizer* opt,

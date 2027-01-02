@@ -122,7 +122,8 @@ def export_qwen3_bundle(
     model: Qwen3ForCausalLM,
     out_dir: str | Path,
     *,
-    max_seq_len: int = 512,
+    max_seq_len: int = 4096,
+    prefill_chunk_size: Optional[int] = 64,
     activation_dtype: str = "f32",
     tokenizer_json_path: Optional[str | Path] = None,
     preferred_backend: str = "webgpu",
@@ -163,6 +164,7 @@ def export_qwen3_bundle(
             extra_files["tokenizer.json"] = tp.read_bytes()
 
     cfg = cpu_model.config
+    s_cap = int(max_seq_len) if prefill_chunk_size is None else min(int(max_seq_len), max(1, int(prefill_chunk_size)))
     res = kr.export_kiri_bundle(
         functions={
             "decode_step": {
@@ -171,7 +173,7 @@ def export_qwen3_bundle(
                 "input_names": ["input_ids", "pos_offset"],
                 "output_names": ["logits"],
                 "dynamic_axes": {"input_ids": {1: "S"}},
-                "max_dims": {"S": int(max_seq_len)},
+                "max_dims": {"S": s_cap},
                 "activation_dtype": activation_dtype,
                 "preferred_backend": preferred_backend,
             }
@@ -188,7 +190,7 @@ def export_qwen3_bundle(
             "bos_id": int(cfg.bos_token_id),
             "eos_id": int(cfg.eos_token_id),
             "stop_ids": [151645, 151643],
-            "max_tokens": min(256, int(max_seq_len) // 2),
+            "max_tokens": min(3072, max(1, int(max_seq_len) - 256)),
         },
         metadata={
             "architecture": "qwen3",

@@ -11,14 +11,14 @@ KIRI separates responsibilities strictly between **C++23 (`engine/`)** and **Pyt
 
 ### Concrete Boundary Rules
 
-1. **Sink heavy matrix math into C++23 (`engine/`), expose via C ABI to Python**:
-   - Any CPU/compute-bound routine that takes plain tensors/matrices and returns quantized codes, scales, permutations, or RD allocations (e.g. Col-Trellis OBQ, E8 VQ, Cholesky OBQ, weighted SVD / Hungarian alignment, RD Lagrangian solver) belongs in `engine/` and should be called from Python via the C API rather than re-implemented in Python.
-   - **No duplicate solvers or encoders**: keep `engine/src/kiri_solver.cpp` and `engine/src/passes/kiri_quant_passes.cpp` in sync with Python SDK capabilities (e.g. Col-Trellis parity between `kiri opt` and `kiri.Recipe`). When adding a new quantization/encoding primitive, treat Python as the prototype/wrapper and migrate the hot loop into `engine/`.
+1. **C++23 First — build every compute kernel, structural folding solver, and IR pass directly in C++23 (`engine/`) from day one**:
+   - **Never prototype compute-heavy algorithms in Python first and plan to port them later.** Every CPU/numerical routine that takes plain tensors/matrices and computes quantized codes, scales, permutations, Procrustes rotations, balanced head/neuron clusters, anchored ridge refits, gauge smoothing scales, SVD decompositions, or RD allocations (e.g. Col-Trellis OBQ, E8 VQ, Cholesky OBQ, inter-layer & intra-layer folding, KV-head merging, neuron folding, SwiGLU gauge smoothing, RD Lagrangian solver) **must be implemented directly in C++23 (`engine/`) from the start** and exposed via C ABI (`engine/include/kiri_optimizer.h` + `kiri/optimizer/native_engine.py`).
+   - **No duplicate solvers or encoders**: keep `engine/src/kiri_solver.cpp`, `engine/src/kiri_loop_align.cpp`, `engine/src/kiri_intra_fold.cpp`, and `engine/src/passes/` as the single source of truth; Python wrappers (`kiri/`) must only collect PyTorch activations/tensors, call the C ABI, and write results back into PyTorch modules.
 2. **Keep `engine/` zero-LibTorch and lightweight**:
    - Never introduce LibTorch or Python runtime dependencies into `engine/`. `libkiri_optimizer` and `kiri-opt` must stay standalone C++23 so wheels, CI, and offline `kiri opt` binaries remain fast and portable.
-3. **Keep PyTorch execution & Autograd in Python (`kiri/`)**:
-   - Do not re-invent autograd in C++. Anything requiring gradients (`collect_output_fisher`, `collect_block_output_fisher`, `polish_model`, `refine_trellis_codes`, user-supplied `loss_fn` / `val_fn`) or arbitrary PyTorch module forward hooks (`quantize_blocks_asymmetric`, `quantize_blocks_hybrid_asymmetric`) stays in Python.
-   - New algorithmic ideas (new loop-folding heuristics, alignment objectives, mixed-rate policies) should be validated end-to-end in Python first on held-out benchmarks, then promoted into `engine/` once proven.
+3. **Restrict Python (`kiri/`) strictly to PyTorch orchestration & Autograd**:
+   - Do not re-invent autograd in C++. Only PyTorch-specific orchestration (forward hooks, calibration capture, module replacement, `kiri.Recipe`, CLI) and gradient-based routines (`collect_output_fisher`, `collect_block_output_fisher`, `polish_model`, `refine_trellis_codes`, user-supplied `loss_fn` / `val_fn`) belong in Python.
+   - All numerical math invoked by those Python orchestrators must call into `engine/` via the C ABI rather than implementing compute loops in Python/NumPy.
 4. **Offline Graph IR passes vs. Runtime kernels**:
    - Structural rewrites that share weights (e.g. inter-layer loop folding) rely on `WeightDedupPass` and existing runtime ops (`trellis_linear`, `e8_linear`, `w4_linear`, `w8_linear`, etc.)—avoid adding bespoke runtime opcodes unless existing ops cannot represent the computation without memory/precision loss.
 
