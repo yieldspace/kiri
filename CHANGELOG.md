@@ -2,6 +2,25 @@
 
 All notable changes to **KIRI** will be documented in this file.
 
+## [0.10.0] - 2027-01-02
+
+### Breaking Changes
+
+- **Intuitive `kiri opt` / `kiri-opt` CLI Flag Names**: Replaced cryptic acronyms and ambiguous numeric flags 1-to-1 across Python CLI (`kiri/cli.py`, `kiri/kit.py`), C++23 CLI (`engine/src/kiri_opt_main.cpp`), and skill docs (e.g. `--no-error-compensation`, `--no-rotation`, `--no-shared-rotation`, `--scale-format compact|fp16`, `--effort`, `--min-layer-size`, `--embedding-precision`, `--auto-fp16`, `--low-rank-residual`, `--calibration-data`, `--merge-parallel-linears`, `--keep-mlp-width`, `--conv1x1-to-linear`, `--keep-conv-channels`, `--drop-redundant-blocks`, `--keep-block-ratio`, `--no-constant-folding`), and added first-class loop-folding flags (`--fold-loops`, `--loop-min-similarity`, `--loop-cluster-size`, `--loop-max-distance`).
+- **Retired Legacy Checkpoint & Redundant Python Optimizer Layers**: Removed `kiri/checkpoint.py`, `kiri/codec.py`, and superseded Python optimizer pipeline modules in favor of the unified C++23 `libkiri_optimizer` engine (`engine/`) and canonical Graph IR bundles (`kiri_graph.json` + `model.safetensors`).
+
+### Added
+
+- **Inter-Layer Loop Folding (`kiri/loop_fold.py`, `Recipe.fold_loops`, C++23 `engine/src/kiri_loop_align.cpp` & `graph-loop-fold`)**:
+  - Automatic detection of isomorphic full blocks and sub-blocks (e.g. `.mlp` across alternating global/local attention stacks), K-layer cluster anchors (`max_cluster_size=3,4`), and similarity-ranked non-adjacent anchors (`allow_non_adjacent=True`).
+  - Exact lossless gauge alignment for GeGLU/SwiGLU/plain-FFN (with Hessian-weighted activation-space matching `data_driven_align=True`) and MHA/GQA attention (2-level KV-group/Q-head permutation + per-KV-group `V/Wo` Orthogonal Procrustes with QK-Norm and V-bias support).
+  - Sub-1-bit compression modes: packed INT4 & INT8 low-rank residuals (`QuantizedLowRankLinear`, `loop_lrq4_r16/32/64`, `sub_loop_lrq4_r*`), double-sided diagonal IA3 adapters (`DiagonalAdaptedLoopLinear`, `loop_ia3`, `sub_loop_ia3`), causal 2-anchor multi-base linear combinations (`multi_base=True`), Hessian-weighted Joint-Centroid bases + Joint-OBQ (`joint_centroid=True`), Empirical-Bayes per-channel `vector_beta` gates, and quantized-base RD evaluation (`quantized_base_rd=True`).
+  - First-class Graph IR export via `kiri-runtime>=0.4.0` (`w4_linear`/`w8_linear`/`trellis_linear`/`mul`/`add`, zero base weight duplication).
+  - On RTX 5090, Qwen3-0.6B at `1.00 bpw+polish` (`47.15 MB`) beats uniform `1.20 bpw` on every metric (`KL=3.369`, `PPL=840.1`, `top1=19.37%` vs `KL=3.736`, `PPL=1097.8`, `top1=19.01%`), and `0.80 bpw+polish` improves PPL 7.2× (`9978.4 → 1392.4`). On Laya 421M, `1.20 bpw` reaches `82.61%` agreement (`19/23` vs `16/23` baseline) and `0.80 bpw` (`-34%` size) still reaches `73.91%` (`17/23`).
+- **Composite Hidden-MSE + Logit-KL Polish (`kiri/polish.py`, `kiri/kit.py`)**: Added `capture_block_hiddens` and `composite_kd_loss`, plus `lrq_lr_mult=0.25`, `DiagonalAdaptedLoopLinear`, and `extra_alphas` support in `polish_model`.
+- **Zero-`nvcc` NVRTC TensorCore Col-Trellis CUDA Encoder (`kiri/kernels/cuda_trellis_nvrtc.py`)**: Bank-conflict-free transposed-LUT SMEM Viterbi + Blocked Group-64 cuBLAS TensorCore OBQ, accelerating full Qwen3-0.6B quantization by ~4.8× on RTX 5090 (`169.9s → 35.3s`), alongside NEON/AVX2 CPU Viterbi & C++23 BLAS-3 alignment speedups.
+- **Repository Policy (`AGENTS.md`)**: Documented the Thin Python + Thick C++23 Compute Core boundary, intuitive CLI flag naming policy, and no-versioned-systems policy.
+
 ## [0.9.0] - 2027-01-01
 
 ### Breaking Changes
