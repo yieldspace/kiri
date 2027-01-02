@@ -256,11 +256,20 @@ def load_qwen3(
     device: str | torch.device = "cuda",
     dtype: torch.dtype = torch.float16,
 ) -> Qwen3ForCausalLM:
-    """Load Qwen3ForCausalLM directly from `config.json` + `model.safetensors` (no transformers needed)."""
+    """Load Qwen3ForCausalLM directly from `config.json` + single or sharded `.safetensors` (no transformers needed)."""
     p = Path(model_dir)
     cfg = Qwen3Config.from_dict(json.loads((p / "config.json").read_text(encoding="utf-8")))
     model = Qwen3ForCausalLM(cfg)
-    sd = load_file(str(p / "model.safetensors"), device="cpu")
+    single_st = p / "model.safetensors"
+    if single_st.is_file():
+        sd = load_file(str(single_st), device="cpu")
+    else:
+        shards = sorted(p.glob("model-*.safetensors"))
+        if not shards:
+            raise FileNotFoundError(f"No model.safetensors or model-*.safetensors found in {p}")
+        sd = {}
+        for sh in shards:
+            sd.update(load_file(str(sh), device="cpu"))
     if cfg.tie_word_embeddings and "lm_head.weight" not in sd and "model.embed_tokens.weight" in sd:
         sd["lm_head.weight"] = sd["model.embed_tokens.weight"]
     missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -318,59 +327,114 @@ def quantize_qwen3_tied_head(
     model: Qwen3ForCausalLM,
     *,
     bits: int = 4,
+    mode: Optional[str] = None,
     group_size: int = 128,
+    fwht_block_size: int = 128,
+    scale_quant: str = "uint8_row",
 ) -> Dict[str, Any]:
-    """Quantize tied `model.embed_tokens` + `lm_head` to shared W4 or W8 packed tensor (stored ONCE!)."""
-    from kiri.quant import QuantSpec, QuantizedEmbedding, QuantizedLinear, pack_int4, quantize_groupwise_rtn
+    """Quantize tied `model.embed_tokens` + `lm_head` to a single shared quantized tensor (stored ONCE!).
 
-    if bits not in (4, 8):
-        raise ValueError(f"bits must be 4 or 8, got {bits}")
+    Supports integer `bits in (4, 8)` (`mode="4bit"` / `"8bit"`) as well as E8 lattice modes
+    (`mode="1.5bit"` / `"2bit"` / `"2.5bit"` / `"3bit"` / `"e8-1.5bit"` / `"e8-2bit"` / `"e8-2.5bit"`).
+    """
+    from kiri.quant import QuantSpec, QuantizedEmbedding, QuantizedLinear, pack_int4, quantize_groupwise_rtn
 
     emb = model.model.embed_tokens
     if not isinstance(emb, nn.Embedding):
         return {"skipped": True}
 
+    eff_mode = (mode or f"{bits}bit").strip().lower()
+    if eff_mode in ("4bit", "8bit"):
+        bits = 4 if eff_mode == "4bit" else 8
+        w = emb.weight.detach()
+        dev = w.device
+        v_sz, d_model = int(w.shape[0]), int(w.shape[1])
+
+        spec = QuantSpec(bits=bits, group_size=group_size, symmetric=True, scale_bits=16, mse_scale_search=True)
+        chunk = 16384
+        q_parts: List[torch.Tensor] = []
+        s_parts: List[torch.Tensor] = []
+        for r0 in range(0, v_sz, chunk):
+            r1 = min(v_sz, r0 + chunk)
+            res = quantize_groupwise_rtn(w[r0:r1].float(), spec)
+            if bits == 4:
+                q_parts.append(pack_int4(res.q_int, symmetric=True))
+            else:
+                q_parts.append(res.q_int.to(torch.int8))
+            s_parts.append(res.scales.to(torch.float16))
+
+        q_full = torch.cat(q_parts, dim=0).to(dev).contiguous()
+        s_full = torch.cat(s_parts, dim=0).to(dev).contiguous()
+
+        if bits == 4:
+            q_lm = QuantizedLinear(d_model, v_sz, spec, qweight_packed=q_full, scales=s_full, bias=None)
+            q_emb = QuantizedEmbedding(
+                v_sz, d_model, qweight_packed=q_full, scales=s_full, bits=4, group_size=group_size
+            )
+        else:
+            q_lm = QuantizedLinear(d_model, v_sz, spec, q_int=q_full, scales=s_full, bias=None)
+            q_emb = QuantizedEmbedding(
+                v_sz, d_model, qweight=q_full, scales=s_full, bits=8, group_size=group_size
+            )
+        assert q_lm.qweight_packed.data_ptr() == q_emb.qweight_packed.data_ptr() if bits == 4 else (
+            q_lm.qweight.data_ptr() == q_emb.qweight.data_ptr()
+        ), "Tied head weights must share the exact same underlying storage!"
+        assert q_lm.scales.data_ptr() == q_emb.scales.data_ptr(), "Tied head scales must share storage!"
+
+        model.model.embed_tokens = q_emb
+        model.lm_head = q_lm
+        shared_bytes = int(q_full.numel() * q_full.element_size() + s_full.numel() * s_full.element_size())
+        return {"mode": eff_mode, "bits": bits, "group_size": group_size, "shared_mb": round(shared_bytes / 1e6, 2)}
+
+    # E8 lattice tied embedding + lm_head (shares codes/scales/scale_row with zero duplication!)
+    e8_bpb = {
+        "1bit": 8, "e8-1bit": 8,
+        "1.5bit": 12, "e8-1.5bit": 12,
+        "2bit": 16, "e8-2bit": 16,
+        "2.5bit": 20, "e8-2.5bit": 20,
+        "3bit": 24, "e8-3bit": 24,
+    }
+    if eff_mode not in e8_bpb:
+        raise ValueError(f"Unsupported tied head mode: {eff_mode!r}")
+
+    from kiri.kit import SeedVQEmbedding
+    from kiri.seed_vq import SeedVQLinear, SeedVQSpec
+
     w = emb.weight.detach()
     dev = w.device
     v_sz, d_model = int(w.shape[0]), int(w.shape[1])
-
-    spec = QuantSpec(bits=bits, group_size=group_size, symmetric=True, scale_bits=16, mse_scale_search=True)
-    # Chunk rows so 151,936 x 1024 RTN stays low-VRAM & blazingly fast on CUDA
-    chunk = 16384
-    q_parts: List[torch.Tensor] = []
-    s_parts: List[torch.Tensor] = []
-    for r0 in range(0, v_sz, chunk):
-        r1 = min(v_sz, r0 + chunk)
-        res = quantize_groupwise_rtn(w[r0:r1].float(), spec)
-        if bits == 4:
-            q_parts.append(pack_int4(res.q_int, symmetric=True))
-        else:
-            q_parts.append(res.q_int.to(torch.int8))
-        s_parts.append(res.scales.to(torch.float16))
-
-    q_full = torch.cat(q_parts, dim=0).to(dev).contiguous()
-    s_full = torch.cat(s_parts, dim=0).to(dev).contiguous()
-
-    # Build tied QuantizedLinear (`lm_head`) & QuantizedEmbedding sharing the EXACT same qweight & scales buffers!
-    if bits == 4:
-        q_lm = QuantizedLinear(d_model, v_sz, spec, qweight_packed=q_full, scales=s_full, bias=None)
-        q_emb = QuantizedEmbedding(
-            v_sz, d_model, qweight_packed=q_full, scales=s_full, bits=4, group_size=group_size
-        )
-    else:
-        q_lm = QuantizedLinear(d_model, v_sz, spec, q_int=q_full, scales=s_full, bias=None)
-        q_emb = QuantizedEmbedding(
-            v_sz, d_model, qweight=q_full, scales=s_full, bits=8, group_size=group_size
-        )
-    assert q_lm.qweight_packed.data_ptr() == q_emb.qweight_packed.data_ptr() if bits == 4 else (
-        q_lm.qweight.data_ptr() == q_emb.qweight.data_ptr()
-    ), "Tied head weights must share the exact same underlying storage!"
-    assert q_lm.scales.data_ptr() == q_emb.scales.data_ptr(), "Tied head scales must share storage!"
-
+    eff_fwht = int(fwht_block_size)
+    while eff_fwht >= 8 and (d_model % eff_fwht != 0):
+        eff_fwht //= 2
+    if d_model % eff_fwht != 0:
+        eff_fwht = 0
+    spec = SeedVQSpec(
+        bits_per_block=e8_bpb[eff_mode],
+        group_size=group_size,
+        use_fwht=(eff_fwht >= 8),
+        fwht_block_size=eff_fwht,
+        scale_quant=scale_quant,
+    )
+    q_emb = SeedVQEmbedding.from_embedding(emb, spec, chunk_rows=16384, device=dev)
+    q_lm = SeedVQLinear(
+        in_features=d_model,
+        out_features=v_sz,
+        spec=spec,
+        codes=q_emb.codes,
+        scales=q_emb.scales,
+        scale_row=q_emb.scale_row,
+        bias=None,
+    )
+    assert q_lm.codes.data_ptr() == q_emb.codes.data_ptr(), "Tied E8 head codes must share storage!"
+    assert q_lm.scales.data_ptr() == q_emb.scales.data_ptr(), "Tied E8 head scales must share storage!"
     model.model.embed_tokens = q_emb
     model.lm_head = q_lm
-    shared_bytes = int(q_full.numel() * q_full.element_size() + s_full.numel() * s_full.element_size())
-    return {"bits": bits, "group_size": group_size, "shared_mb": round(shared_bytes / 1e6, 2)}
+    shared_bytes = int(
+        q_emb.codes.numel() * q_emb.codes.element_size()
+        + q_emb.scales.numel() * q_emb.scales.element_size()
+        + (q_emb.scale_row.numel() * q_emb.scale_row.element_size() if q_emb.scale_row is not None else 0)
+    )
+    return {"mode": eff_mode, "group_size": group_size, "shared_mb": round(shared_bytes / 1e6, 2)}
 
 
 @torch.no_grad()

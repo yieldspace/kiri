@@ -127,7 +127,7 @@ def export_qwen3_bundle(
     tokenizer_json_path: Optional[str | Path] = None,
     preferred_backend: str = "webgpu",
 ) -> Dict[str, Any]:
-    """Export `Qwen3ForCausalLM` to a single v2 `kiri_graph.json` + `model.safetensors` bundle."""
+    """Export `Qwen3ForCausalLM` to a single `kiri_graph.json` + `model.safetensors` bundle."""
     kr = import_kiri_runtime()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -137,7 +137,7 @@ def export_qwen3_bundle(
     emb_m = getattr(cpu_model.model, "embed_tokens", None)
     lm_m = getattr(cpu_model, "lm_head", None)
     if getattr(cpu_model.config, "tie_word_embeddings", False) and emb_m is not None and lm_m is not None:
-        for bname in ("qweight_packed", "qweight", "scales"):
+        for bname in ("qweight_packed", "qweight", "codes", "scales", "scale_row"):
             eb = getattr(emb_m, bname, None)
             lb = getattr(lm_m, bname, None)
             if isinstance(eb, torch.Tensor) and isinstance(lb, torch.Tensor) and eb.shape == lb.shape and eb.dtype == lb.dtype:
@@ -213,7 +213,7 @@ def verify_qwen3_bundle(
     max_new_tokens: int = 8,
     device: str = "auto",
 ) -> Dict[str, Any]:
-    """Verify exported Qwen3 v2 bundle via `kiri_runtime.Session` against PyTorch."""
+    """Verify exported Qwen3 bundle via `kiri_runtime.Session` against PyTorch."""
     kr = import_kiri_runtime()
     cpu_m = model.to("cpu").eval()
     ref_tokens = generate_qwen3_greedy(cpu_m, prompt_ids, max_new_tokens=max_new_tokens)
