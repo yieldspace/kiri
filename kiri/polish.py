@@ -1,19 +1,14 @@
-"""Carve-then-Polish v4.0 (clearly separated from Zero-SGD carving).
+"""KIRI QAT-STE & Distillation Loss Utilities (`kiri.polish`).
 
 Provides:
-  - `self_distill_polish` (legacy v3.0 API, kept 100% backward compatible)
   - `vocab_remapped_kl_loss` (FP32 masked KL with VocabRemapWrapper & multi-head dict support)
   - `masked_normalized_hidden_mse` (scale-normalized 1 - R^2 masked hidden MSE)
-  - `enable_qat_ste` / `finalize_qat_ste` (LSQ STE toggle for QuantizedLinear/Conv1d)
-  - `polish_carved_model` (strict BN/Dropout .eval(), Embeddings frozen, zero weight decay,
-    proximal SCC anchor, grad clip 1.0, validation-guarded monotonic rollback)
+  - `enable_qat_ste` / `finalize_qat_ste` (LSQ STE toggle for QuantizedLinear/Conv1d/SeedVQ/Trellis/LRQ)
+  - Re-exports the single canonical `polish_model` and `refine_trellis_codes` from `kiri.kit`.
 """
 
 from __future__ import annotations
 
-import copy
-import math
-import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -21,57 +16,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from kiri.quant import QuantizedConv1d, QuantizedLinear
-
-
-def self_distill_polish(
-    student: nn.Module,
-    teacher: nn.Module,
-    batches: Iterable[dict],
-    forward_logits_fn: Callable[[nn.Module, dict], torch.Tensor],
-    steps: int = 120,
-    lr: float = 2e-5,
-    temperature: float = 1.5,
-    weight_decay: float = 0.01,
-    grad_clip: float = 1.0,
-) -> List[float]:
-    """Run short unlabeled KL self-distillation from teacher logits to carved student."""
-    teacher.eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
-
-    student.train()
-    for p in student.parameters():
-        p.requires_grad_(True)
-
-    opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
-
-    batch_list = list(batches)
-    if not batch_list:
-        return []
-
-    losses: List[float] = []
-    for step in range(steps):
-        batch = batch_list[step % len(batch_list)]
-        with torch.no_grad():
-            t_logits = forward_logits_fn(teacher, batch)
-        s_logits = forward_logits_fn(student, batch)
-        if s_logits.shape != t_logits.shape:
-            min_v = min(s_logits.shape[-1], t_logits.shape[-1])
-            s_logits = s_logits[..., :min_v]
-            t_logits = t_logits[..., :min_v]
-        s_lp = F.log_softmax(s_logits.float() / temperature, dim=-1)
-        t_p = F.softmax(t_logits.float() / temperature, dim=-1)
-        loss = F.kl_div(s_lp, t_p, reduction="batchmean") * (temperature * temperature)
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(student.parameters(), grad_clip)
-        opt.step()
-        sched.step()
-        losses.append(float(loss.item()))
-
-    student.eval()
-    return losses
 
 
 def _extract_kept_ids(
@@ -282,6 +226,110 @@ def masked_normalized_hidden_mse(
     return total
 
 
+def _resolve_blocks_attr(model: nn.Module, blocks_attr: str) -> nn.ModuleList:
+    cur: Any = model
+    for part in blocks_attr.split("."):
+        cur = getattr(cur, part)
+    return cur
+
+
+def _extract_primary_tensor(out: Any) -> Optional[torch.Tensor]:
+    if isinstance(out, torch.Tensor):
+        return out
+    if isinstance(out, (tuple, list)):
+        for item in out:
+            if isinstance(item, torch.Tensor):
+                return item
+    if isinstance(out, dict):
+        for item in out.values():
+            if isinstance(item, torch.Tensor):
+                return item
+    return None
+
+
+def capture_block_hiddens(
+    model: nn.Module,
+    blocks_attr: str,
+    forward_fn: Callable[[nn.Module], Any],
+    *,
+    block_indices: Optional[Sequence[int]] = None,
+    num_taps: int = 6,
+    detach_cpu: bool = False,
+) -> Tuple[Any, List[torch.Tensor]]:
+    """Run `forward_fn(model)` while tapping intermediate block outputs for hidden-state KD.
+
+    When `detach_cpu=True` (teacher caching), tapped tensors are detached and moved to CPU.
+    When `detach_cpu=False` (student training), tensors stay attached to the autograd graph.
+    """
+    blocks = _resolve_blocks_attr(model, blocks_attr)
+    n_blocks = len(blocks)
+    if block_indices is not None:
+        taps = [int(i) for i in block_indices if 0 <= int(i) < n_blocks]
+    elif n_blocks <= num_taps:
+        taps = list(range(n_blocks))
+    else:
+        step = float(n_blocks - 1) / float(max(1, num_taps - 1))
+        taps = sorted({min(n_blocks - 1, int(round(k * step))) for k in range(num_taps)})
+
+    captured: Dict[int, torch.Tensor] = {}
+    hooks = []
+    for idx in taps:
+        def _mk(bi: int):
+            def _h(_m: nn.Module, _inp: tuple, out: Any) -> None:
+                t = _extract_primary_tensor(out)
+                if t is not None:
+                    captured[bi] = t.detach().cpu() if detach_cpu else t
+            return _h
+        hooks.append(blocks[idx].register_forward_hook(_mk(idx)))
+
+    try:
+        out = forward_fn(model)
+    finally:
+        for h in hooks:
+            h.remove()
+
+    hiddens = [captured[i] for i in taps if i in captured]
+    return out, hiddens
+
+
+def composite_kd_loss(
+    student_logits: Union[torch.Tensor, Dict[str, torch.Tensor]],
+    teacher_logits: Union[torch.Tensor, Dict[str, torch.Tensor]],
+    student_hiddens: Optional[Sequence[torch.Tensor]] = None,
+    teacher_hiddens: Optional[Sequence[torch.Tensor]] = None,
+    *,
+    mask: Optional[Union[torch.Tensor, Dict[str, torch.Tensor]]] = None,
+    hidden_mask: Optional[Union[torch.Tensor, Sequence[Optional[torch.Tensor]]]] = None,
+    hidden_weight: float = 0.5,
+    temperature: float = 1.0,
+    remap: Any = None,
+    kept_vocab_ids: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Composite Polish objective: FP32 logit KL + scale-normalized intermediate hidden-state MSE."""
+    kl, _ = vocab_remapped_kl_loss(
+        student_logits,
+        teacher_logits,
+        mask=mask,
+        remap=remap,
+        kept_vocab_ids=kept_vocab_ids,
+        temperature=temperature,
+    )
+    if (
+        hidden_weight > 0.0
+        and student_hiddens is not None
+        and teacher_hiddens is not None
+        and len(student_hiddens) > 0
+        and len(student_hiddens) == len(teacher_hiddens)
+    ):
+        t_aligned = [
+            th.to(device=sh.device, dtype=torch.float32)
+            for sh, th in zip(student_hiddens, teacher_hiddens)
+        ]
+        hmse = masked_normalized_hidden_mse(student_hiddens, t_aligned, masks=hidden_mask)
+        return kl + float(hidden_weight) * hmse
+    return kl
+
+
 def _collect_lrq_child_ids(model: nn.Module) -> set[int]:
     """Collect object ids of `lrq_u` and `lrq_v` children across all LRQLinear/LRQConv1d modules."""
     ids: set[int] = set()
@@ -318,6 +366,8 @@ def enable_qat_ste(
             )
             count += 1
         elif hasattr(m, "enter_coeff_polish_mode") and callable(m.enter_coeff_polish_mode):
+            if m.__class__.__name__ == "QuantizedLowRankLinear" and not lrq_learn_weights:
+                continue
             m.enter_coeff_polish_mode()
             count += 1
     return count
@@ -354,392 +404,23 @@ def _freeze_bn_dropout_embeddings(model: nn.Module) -> None:
                 p.requires_grad_(False)
 
 
-def _unpack_forward_output(out: Any) -> Tuple[Any, Optional[torch.Tensor]]:
-    """Extract (logits, mask) from flexible forward_outputs_fn return value."""
-    if isinstance(out, tuple) and len(out) == 2 and (out[1] is None or isinstance(out[1], (torch.Tensor, dict))):
-        return out[0], out[1]
-    if isinstance(out, dict) and "logits" in out:
-        return out["logits"], out.get("mask")
-    return out, None
+def __getattr__(name: str) -> Any:
+    if name in ("polish_model", "refine_trellis_codes"):
+        from kiri import kit
+
+        val = getattr(kit, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module 'kiri.polish' has no attribute {name!r}")
 
 
-def _snapshot_trainable_and_buffers(
-    model: nn.Module,
-    keys: Optional[Sequence[str]] = None,
-) -> Dict[str, torch.Tensor]:
-    sd = model.state_dict()
-    if keys is not None:
-        return {name: sd[name].detach().cpu().clone() for name in keys if name in sd}
-    return {name: t.detach().cpu().clone() for name, t in sd.items()}
-
-
-def _restore_snapshot(model: nn.Module, snap: Dict[str, torch.Tensor]) -> None:
-    with torch.no_grad():
-        cur_state = dict(model.named_parameters())
-        cur_bufs = dict(model.named_buffers())
-        for name, val in snap.items():
-            if name in cur_state:
-                cur_state[name].data.copy_(val.to(device=cur_state[name].device, dtype=cur_state[name].dtype))
-            elif name in cur_bufs:
-                cur_bufs[name].data.copy_(val.to(device=cur_bufs[name].device, dtype=cur_bufs[name].dtype))
-    # Clear any non-registered derived caches (e.g., SeedVQ `_scales_fp16_cache` / `_cached_weight`)
-    for mod in model.modules():
-        if hasattr(mod, "_scales_fp16_cache"):
-            mod._scales_fp16_cache = None
-        if hasattr(mod, "_cached_weight"):
-            mod._cached_weight = None
-
-
-def polish_carved_model(
-    student: nn.Module,
-    teacher: nn.Module,
-    train_batches: Iterable[Any],
-    forward_outputs_fn: Callable[[nn.Module, Any], Any],
-    *,
-    val_batches: Optional[Iterable[Any]] = None,
-    hidden_taps_fn: Optional[Callable[[nn.Module, Any], Sequence[torch.Tensor]]] = None,
-    remap: Any = None,
-    kept_vocab_ids: Optional[torch.Tensor] = None,
-    kl_weight: float = 1.0,
-    hidden_weight: float = 1.0,
-    anchor_weight: float = 0.0,
-    temperature: float = 1.0,
-    max_steps: int = 150,
-    lr: float = 2e-5,
-    qat_ste: bool = False,
-    qat_learn_weights: bool = True,
-    lrq_learn_weights: bool = True,
-    warmup_steps: int = 10,
-    scale_lr_mult: float = 2.0,
-    max_wall_seconds: Optional[float] = None,
-    eval_every: int = 25,
-    patience_evals: int = 3,
-    device: Optional[torch.device] = None,
-) -> Dict[str, Any]:
-    """Carve-then-Polish v4.0 with strict hygiene and validation-guarded monotonic rollback."""
-    if device is not None:
-        student.to(device)
-        teacher.to(device)
-
-    teacher.eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
-
-    train_list = list(train_batches)
-    val_list = list(val_batches) if val_batches is not None else train_list
-    if not train_list:
-        return {
-            "step0_val_loss": 0.0,
-            "final_val_loss": 0.0,
-            "best_val_loss": 0.0,
-            "steps_run": 0,
-            "rolled_back": False,
-            "history": [],
-            "dropped_mass": 0.0,
-            "elapsed_s": 0.0,
-        }
-
-    # Snapshot the REAL physical packed model BEFORE enabling QAT-STE
-    pre_qat_snap = _snapshot_trainable_and_buffers(student)
-    physical_keys = tuple(pre_qat_snap.keys())
-
-    def _compute_batch_loss(batch: Any, is_eval: bool) -> Tuple[torch.Tensor, float]:
-        with torch.no_grad():
-            t_out = forward_outputs_fn(teacher, batch)
-            t_logits, t_mask = _unpack_forward_output(t_out)
-            t_hids = hidden_taps_fn(teacher, batch) if (hidden_taps_fn is not None and hidden_weight > 0.0) else None
-
-        s_out = forward_outputs_fn(student, batch)
-        s_logits, s_mask = _unpack_forward_output(s_out)
-        mask = s_mask if s_mask is not None else t_mask
-
-        loss_total: Optional[torch.Tensor] = None
-        dropped = 0.0
-        if kl_weight > 0.0:
-            kl_l, dropped = vocab_remapped_kl_loss(
-                s_logits,
-                t_logits,
-                mask=mask,
-                remap=remap,
-                kept_vocab_ids=kept_vocab_ids,
-                temperature=temperature,
-            )
-            loss_total = kl_l * float(kl_weight)
-
-        if hidden_taps_fn is not None and hidden_weight > 0.0 and t_hids is not None:
-            s_hids = hidden_taps_fn(student, batch)
-            h_masks: Any = None if isinstance(mask, dict) else mask
-            if isinstance(s_hids, tuple) and len(s_hids) == 2 and isinstance(s_hids[0], (list, tuple)) and (
-                s_hids[1] is None or isinstance(s_hids[1], (torch.Tensor, list, tuple))
-            ):
-                s_hids, h_masks = s_hids
-            if isinstance(t_hids, tuple) and len(t_hids) == 2 and isinstance(t_hids[0], (list, tuple)) and (
-                t_hids[1] is None or isinstance(t_hids[1], (torch.Tensor, list, tuple))
-            ):
-                t_hids, _ = t_hids
-            h_l = masked_normalized_hidden_mse(s_hids, t_hids, masks=h_masks)
-            term = h_l * float(hidden_weight)
-            loss_total = term if loss_total is None else (loss_total + term)
-
-        if loss_total is None:
-            loss_total = torch.zeros((), device=next(student.parameters()).device, requires_grad=not is_eval)
-
-        if not is_eval and anchor_weight > 0.0 and anchor_ref:
-            anc = torch.zeros((), device=loss_total.device, dtype=torch.float32)
-            for n, p in trainable_params:
-                ref = anchor_ref[n]
-                anc = anc + (p.float() - ref.float()).square().sum()
-            loss_total = loss_total + anc * float(anchor_weight)
-
-        return loss_total, dropped
-
-    def _swap_qat_to_packed() -> List[Tuple[Any, str, Dict[str, torch.Tensor]]]:
-        saved: List[Tuple[Any, str, Dict[str, torch.Tensor]]] = []
-        try:
-            for m in student.modules():
-                if isinstance(m, (QuantizedLinear, QuantizedConv1d)) and m._qat_active:
-                    packed_new = m._compute_packed_qat_buffers()
-                    orig_bufs = {name: getattr(m, name).detach().clone() for name in packed_new}
-                    saved.append((m, "_qat_active", orig_bufs))
-                    with torch.no_grad():
-                        for name, buf in packed_new.items():
-                            getattr(m, name).copy_(buf)
-                    m._qat_active = False
-                elif getattr(m, "_polish_active", False) and getattr(m, "_polish_scales", None) is not None:
-                    spec = getattr(m, "spec", None)
-                    if getattr(spec, "scale_quant", "none") == "uint8_row":
-                        from kiri.seed_vq import pack_row_uint8_scales
-
-                        sc_row_new, sc_q_new = pack_row_uint8_scales(m._polish_scales.detach())
-                        if not (torch.isfinite(sc_row_new).all() and torch.isfinite(sc_q_new).all()):
-                            raise FloatingPointError("Non-finite SeedVQ uint8_row scale during candidate repack")
-                        sc_row_new = sc_row_new.to(device=m.scale_row.device, dtype=m.scale_row.dtype)
-                        sc_q_new = sc_q_new.to(device=m.scales.device, dtype=m.scales.dtype)
-                        orig_bufs = {
-                            "scale_row": m.scale_row.detach().clone(),
-                            "scales": m.scales.detach().clone(),
-                        }
-                        saved.append((m, "_polish_active", orig_bufs))
-                        with torch.no_grad():
-                            m.scale_row.copy_(sc_row_new)
-                            m.scales.copy_(sc_q_new)
-                        if hasattr(m, "_scales_fp16_cache"):
-                            m._scales_fp16_cache = None
-                        m._polish_active = False
-                    else:
-                        sc_new = m._polish_scales.detach().to(device=m.scales.device, dtype=m.scales.dtype)
-                        if m.scales.dtype == torch.float16:
-                            min_pos = float(torch.finfo(torch.float16).tiny)
-                            sc_new = torch.where(sc_new > 0, sc_new, torch.full_like(sc_new, min_pos))
-                        else:
-                            sc_new = sc_new.clamp_min(1e-30)
-                        if not torch.isfinite(sc_new).all():
-                            raise FloatingPointError("Non-finite SeedVQ scale during candidate repack")
-                        orig_bufs = {"scales": m.scales.detach().clone()}
-                        saved.append((m, "_polish_active", orig_bufs))
-                        with torch.no_grad():
-                            m.scales.copy_(sc_new)
-                        if hasattr(m, "_scales_fp16_cache"):
-                            m._scales_fp16_cache = None
-                        m._polish_active = False
-        except Exception:
-            if saved:
-                _restore_qat_from_packed(saved)
-            raise
-        return saved
-
-    def _restore_qat_from_packed(saved: List[Tuple[Any, str, Dict[str, torch.Tensor]]]) -> None:
-        with torch.no_grad():
-            for m, flag, orig_bufs in saved:
-                for name, buf in orig_bufs.items():
-                    getattr(m, name).copy_(buf)
-                if hasattr(m, "_scales_fp16_cache"):
-                    m._scales_fp16_cache = None
-                setattr(m, flag, True)
-
-    def _eval_val(simulate_repack: bool = False) -> Tuple[float, float, Optional[Dict[str, torch.Tensor]]]:
-        was_training = student.training
-        student.eval()
-        saved_qat: List[Tuple[Any, Dict[str, torch.Tensor]]] = []
-        cand_snap: Optional[Dict[str, torch.Tensor]] = None
-        try:
-            if simulate_repack:
-                try:
-                    saved_qat = _swap_qat_to_packed()
-                except FloatingPointError:
-                    return float("inf"), 0.0, None
-            tot_l = 0.0
-            tot_d = 0.0
-            with torch.no_grad():
-                for b in val_list:
-                    l_b, d_b = _compute_batch_loss(b, is_eval=True)
-                    tot_l += float(l_b.item())
-                    tot_d += d_b
-            n = float(max(1, len(val_list)))
-            val_l = tot_l / n
-            val_d = tot_d / n
-            if math.isfinite(val_l):
-                cand_snap = _snapshot_trainable_and_buffers(student, keys=physical_keys)
-            return val_l, val_d, cand_snap
-        finally:
-            if saved_qat:
-                _restore_qat_from_packed(saved_qat)
-            if was_training:
-                student.train()
-                _freeze_bn_dropout_embeddings(student)
-
-    t0 = time.perf_counter()
-    step0_val, step0_drop, _ = _eval_val(simulate_repack=False)
-    last_drop = step0_drop
-    best_val = step0_val
-    best_step = 0
-    best_snap = pre_qat_snap
-    stale_evals = 0
-    history: List[Dict[str, float]] = [{"step": 0, "val_loss": step0_val}]
-
-    # Set train mode and enable base grads BEFORE enable_qat_ste so frozen QAT weights stay frozen!
-    student.train()
-    for p in student.parameters():
-        p.requires_grad_(True)
-
-    # Enable QAT-STE AFTER measuring step0_val on the physical packed model
-    if qat_ste:
-        enable_qat_ste(
-            student,
-            learn_scales=True,
-            init_from_comp=bool(qat_learn_weights),
-            learn_weights=qat_learn_weights,
-            lrq_learn_weights=lrq_learn_weights,
-        )
-
-    # Strictly freeze BN, Dropout, and Embeddings (incl. aliases)
-    _freeze_bn_dropout_embeddings(student)
-
-    trainable_params = [(n, p) for n, p in student.named_parameters() if p.requires_grad]
-    params_only = [p for _, p in trainable_params]
-    anchor_ref: Dict[str, torch.Tensor] = {}
-    if anchor_weight > 0.0:
-        anchor_ref = {n: p.detach().clone() for n, p in trainable_params}
-
-    fp16_pairs: List[Tuple[nn.Parameter, nn.Parameter]] = []
-    opt_params: List[nn.Parameter] = []
-    scale_opt_params: List[nn.Parameter] = []
-    base_opt_params: List[nn.Parameter] = []
-    for n, p in trainable_params:
-        if p.dtype == torch.float16:
-            master = p.detach().float().clone().requires_grad_(True)
-            fp16_pairs.append((p, master))
-            target_p = master
-        else:
-            target_p = p
-        opt_params.append(target_p)
-        if n.endswith("_polish_scales") or n.endswith(".scales") or n == "scales":
-            scale_opt_params.append(target_p)
-        else:
-            base_opt_params.append(target_p)
-
-    param_groups: List[Dict[str, Any]] = []
-    if base_opt_params:
-        param_groups.append({"params": base_opt_params, "lr": float(lr)})
-    if scale_opt_params:
-        param_groups.append({"params": scale_opt_params, "lr": float(lr) * float(scale_lr_mult)})
-
-    opt = torch.optim.AdamW(param_groups, lr=lr, weight_decay=0.0) if param_groups else None
-    if opt is not None:
-        if int(warmup_steps) > 0:
-            total_steps = max(1, int(max_steps))
-            w_steps = max(0, min(int(warmup_steps), total_steps))
-
-            def _lr_lambda(cur_step: int) -> float:
-                if w_steps > 0 and cur_step < w_steps:
-                    return float(cur_step + 1) / float(w_steps)
-                denom = max(1, total_steps - w_steps)
-                progress = min(1.0, max(0.0, float(cur_step - w_steps) / float(denom)))
-                cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-                return 0.1 + 0.9 * cosine
-
-            sched: Any = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
-        else:
-            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, max_steps), eta_min=lr * 0.1)
-    else:
-        sched = None
-
-    steps_run = 0
-    eval_period = max(1, int(eval_every))
-    for step in range(1, max_steps + 1):
-        if max_wall_seconds is not None and (time.perf_counter() - t0) >= max_wall_seconds:
-            break
-        batch = train_list[(step - 1) % len(train_list)]
-        loss, drop = _compute_batch_loss(batch, is_eval=False)
-        last_drop = drop
-        if opt is not None and loss.requires_grad:
-            opt.zero_grad(set_to_none=True)
-            for p in params_only:
-                p.grad = None
-            loss.backward()
-            for p, master in fp16_pairs:
-                master.grad = p.grad.detach().float() if p.grad is not None else None
-            all_finite = all(
-                torch.isfinite(p.grad).all()
-                for p in opt_params
-                if p.grad is not None
-            )
-            if all_finite:
-                torch.nn.utils.clip_grad_norm_(opt_params, 1.0)
-                opt.step()
-                if fp16_pairs:
-                    with torch.no_grad():
-                        for p, master in fp16_pairs:
-                            p.data.copy_(master.data.to(p.dtype))
-                if sched is not None:
-                    sched.step()
-            else:
-                opt.zero_grad(set_to_none=True)
-                for p in params_only:
-                    p.grad = None
-        steps_run = step
-
-        if (step % eval_period == 0) or (step == max_steps):
-            val_loss, val_drop, cand_snap = _eval_val(simulate_repack=qat_ste)
-            last_drop = val_drop
-            history.append({"step": step, "train_loss": float(loss.item()), "val_loss": val_loss})
-            if math.isfinite(val_loss) and cand_snap is not None and val_loss < best_val - 1e-12:
-                best_val = val_loss
-                best_step = step
-                best_snap = cand_snap
-                stale_evals = 0
-            else:
-                stale_evals += 1
-                if stale_evals >= patience_evals:
-                    break
-
-    # Finalize QAT back to physical packed modules, then restore the winning physical packed snapshot
-    if qat_ste:
-        finalize_qat_ste(student)
-
-    rolled_back = best_step < steps_run
-    _restore_snapshot(student, best_snap)
-    student.eval()
-
-    # Final physical verification: guarantee returned model is re-evaluated after rollback
-    final_val, final_drop, _ = _eval_val(simulate_repack=False)
-    if not math.isfinite(final_val) or final_val > step0_val:
-        _restore_snapshot(student, pre_qat_snap)
-        student.eval()
-        final_val, final_drop, _ = _eval_val(simulate_repack=False)
-        best_val = final_val
-        best_step = 0
-        rolled_back = True
-
-    elapsed = time.perf_counter() - t0
-    return {
-        "step0_val_loss": float(step0_val),
-        "final_val_loss": float(final_val),
-        "best_val_loss": float(best_val),
-        "best_step": int(best_step),
-        "steps_run": int(steps_run),
-        "rolled_back": bool(rolled_back),
-        "history": history,
-        "dropped_mass": float(final_drop),
-        "elapsed_s": float(elapsed),
-    }
+__all__ = [
+    "vocab_remapped_kl_loss",
+    "masked_normalized_hidden_mse",
+    "capture_block_hiddens",
+    "composite_kd_loss",
+    "enable_qat_ste",
+    "finalize_qat_ste",
+    "polish_model",
+    "refine_trellis_codes",
+]

@@ -4,9 +4,9 @@ Commands:
     kiri build <recipe_or_file>   Load -> [optimize/polish] -> [eval] -> export -> [C++23 opt] -> [verify/bench]
     kiri opt <bundle_or_graph>    Optimize an existing Graph IR bundle with the C++23 compiler
     kiri run <bundle> [input]     Run a bundle via kiri-runtime with model-aware UI (LLM/ASR/TTS/tensor)
-    kiri bench <target>           Benchmark a Graph IR bundle, checkpoint, or ONNX model
-    kiri export <checkpoint>      Convert a standalone checkpoint to ONNX or CoreML
-    kiri info <target>            Inspect a Graph IR bundle or KIRI checkpoint
+    kiri bench <target>           Benchmark a Graph IR bundle or ONNX model
+    kiri export <recipe_or_file>  Export a model recipe/adapter to ONNX or CoreML
+    kiri info <bundle>            Inspect a Graph IR bundle (kiri_graph.json + model.safetensors)
     kiri list <what> [recipe]     Discover recipes, profiles, passes, targets, or stages
     kiri calibrate                Measure live hardware TTI parameters and emit TargetSpec JSON
     kiri doctor                   Verify Python, PyTorch, kiri-runtime backends, and C++23 optimizer
@@ -151,6 +151,11 @@ _PRECISION_ALIASES = {
     "2bit": "2bit", "2.0bit": "2bit", "2": "2bit",
     "1.5bit": "1.5bit", "1.5": "1.5bit",
     "1bit": "1bit", "1.0bit": "1bit", "1": "1bit",
+    "trellis-3bit": "trellis-3bit",
+    "trellis-2.5bit": "trellis-2.5bit",
+    "trellis-2bit": "trellis-2bit",
+    "trellis-1.5bit": "trellis-1.5bit",
+    "trellis-1bit": "trellis-1bit",
 }
 
 
@@ -159,7 +164,7 @@ def _parse_precision(val: str) -> str:
     if key in _PRECISION_ALIASES:
         return _PRECISION_ALIASES[key]
     raise argparse.ArgumentTypeError(
-        f"Invalid precision {val!r}; choose from: auto, fp16, 8bit, 4bit, 3bit, 2.5bit, 2bit, 1.5bit, 1bit"
+        f"Invalid precision {val!r}; choose from: auto, fp16, 8bit, 4bit, 3bit, 2.5bit, 2bit, 1.5bit, 1bit, trellis-1bit..trellis-3bit"
     )
 
 
@@ -189,29 +194,33 @@ def _opt_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
         "opt_level": args.opt_level,
         "passes": args.passes,
         "precision": args.precision,
-        "embed_precision": args.embed_precision,
-        "fp16": args.fp16,
-        "residual_rank": args.residual_rank,
+        "embedding_precision": args.embedding_precision,
+        "auto_fp16": args.auto_fp16,
+        "low_rank_residual": args.low_rank_residual,
         "entropy_weight": args.entropy_weight,
-        "quant_effort": args.quant_effort,
-        "min_quant_params": args.min_quant_params,
-        "scale_quant": args.scale_quant,
+        "effort": args.effort,
+        "min_layer_size": args.min_layer_size,
+        "scale_format": args.scale_format,
         "layer_rules": args.layer_rules,
-        "embed_rules": args.embed_rules,
+        "embedding_rules": args.embedding_rules,
         "protect": args.protect,
         "group_size": args.group_size,
         "size_budget": args.size_budget,
         "latency_budget": args.latency_budget,
-        "no_shared_fwht": args.no_shared_fwht,
-        "no_obq": args.no_obq,
-        "no_fwht": args.no_fwht,
-        "no_const_fold": args.no_const_fold,
-        "prune_width": args.prune_width,
-        "fuse_siblings": args.fuse_siblings,
-        "optimize_conv": args.optimize_conv,
-        "prune_conv": args.prune_conv,
-        "skip_blocks": args.skip_blocks,
-        "keep_blocks": args.keep_blocks,
+        "no_shared_rotation": args.no_shared_rotation,
+        "no_error_compensation": args.no_error_compensation,
+        "no_rotation": args.no_rotation,
+        "no_constant_folding": args.no_constant_folding,
+        "fold_loops": args.fold_loops,
+        "loop_min_similarity": args.loop_min_similarity,
+        "loop_cluster_size": args.loop_cluster_size,
+        "loop_max_distance": args.loop_max_distance,
+        "keep_mlp_width": args.keep_mlp_width,
+        "merge_parallel_linears": args.merge_parallel_linears,
+        "conv1x1_to_linear": args.conv1x1_to_linear,
+        "keep_conv_channels": args.keep_conv_channels,
+        "drop_redundant_blocks": args.drop_redundant_blocks,
+        "keep_block_ratio": args.keep_block_ratio,
         "threads": args.threads,
     }
 
@@ -256,15 +265,15 @@ def benchmark_graph_bundle(
     generate: int = 0,
     prompt: str = "1,2,3,4",
 ) -> dict[str, object]:
-    """Benchmark or generate on a Graph IR v1/v2 bundle via `kiri_runtime` v2 `BundleSession`."""
+    """Benchmark or generate on a Graph IR bundle via `kiri_runtime.Session`."""
     import numpy as np
     from kiri.runner import build_fn_inputs
-    from kiri_runtime import BundleSession
+    from kiri_runtime import Session
 
     eff_warmup = warmup if warmup is not None else (1 if generate > 0 else 5)
     eff_iters = iters if iters is not None else (3 if generate > 0 else 20)
 
-    with BundleSession.load(graph_path, weights_path=weights_path, device=device) as bs:
+    with Session.load(graph_path, weights_path=weights_path, device=device) as bs:
         if generate > 0:
             prompt_ids = [int(x.strip()) for x in prompt.split(",") if x.strip()]
             out_tokens: list[int] = []
@@ -338,48 +347,52 @@ def _add_opt_flags(p: argparse.ArgumentParser) -> None:
         type=_parse_precision,
         default=None,
         metavar="MODE",
-        help="Weight precision: auto | fp16 | 8bit | 4bit | 3bit | 2.5bit | 2bit | 1.5bit | 1bit",
+        help="Weight precision: auto | fp16 | 8bit | 4bit | 3bit | 2.5bit | 2bit | 1.5bit | 1bit | trellis-1bit..3bit",
     )
     g_cmp.add_argument(
-        "--embed-precision",
+        "--embedding-precision",
         type=_parse_precision,
         default=None,
         metavar="MODE",
         help="Embedding & tied output head precision (same choices as --precision)",
     )
-    g_cmp.add_argument("--fp16", action="store_true", help="Auto FP16 activations/weights (keeps norms/softmax/I/O FP32)")
-    g_cmp.add_argument("--group-size", type=int, default=None, help="Quantization group size (default: 128)")
-    g_cmp.add_argument("--scale-quant", choices=("f16", "uint8_row"), default=None, help="Group scale format for 1-3bit layers (default: f16)")
-    g_cmp.add_argument("--residual-rank", type=int, default=None, help="Low-rank residual rank for accuracy recovery on 1-3bit")
-    g_cmp.add_argument("--entropy-weight", type=float, default=None, help="Entropy regularization weight for 1-3bit compression")
-    g_cmp.add_argument("--quant-effort", choices=("fast", "balanced", "max"), default="balanced", help="Quantization search effort")
-    g_cmp.add_argument("--min-quant-params", type=int, default=None, help="Minimum elements to quantize a layer (default: 256)")
-    g_cmp.add_argument("--layer-rules", default=None, metavar="RULES", help="Per-layer overrides, e.g. 'dec.*:3bit:rank=16|enc.*:2bit'")
-    g_cmp.add_argument("--embed-rules", default=None, metavar="RULES", help="Per-embedding precision overrides")
-    g_cmp.add_argument("--protect", default=None, metavar="GLOBS", help="Comma-separated layer patterns to keep unquantized/unpruned")
-    g_cmp.add_argument("--no-shared-fwht", action="store_true", help="Disable shared FWHT rotation hoisting across sibling linears")
-    g_cmp.add_argument("--no-obq", action="store_true", help="Disable Hessian-guided OBQ error compensation")
-    g_cmp.add_argument("--no-fwht", action="store_true", help="Disable FWHT rotation before 1-3bit quantization")
+    g_cmp.add_argument("--auto-fp16", action="store_true", help="Automatically lower activations/weights to FP16 (keeps norms/softmax/I/O FP32)")
+    g_cmp.add_argument("--group-size", type=int, default=None, help="Weights per quantization scale group (default: 128)")
+    g_cmp.add_argument("--scale-format", choices=("fp16", "compact"), default=None, help="Scale storage format for 1-3bit layers: fp16 or compact 8-bit (default: fp16)")
+    g_cmp.add_argument("--low-rank-residual", type=int, default=None, metavar="RANK", help="Low-rank residual rank for accuracy recovery on 1-3bit layers")
+    g_cmp.add_argument("--entropy-weight", type=float, default=None, help="Entropy penalty weight for smaller compressed archives on 1-3bit layers")
+    g_cmp.add_argument("--effort", choices=("fast", "balanced", "max"), default="balanced", help="Compression search effort")
+    g_cmp.add_argument("--min-layer-size", type=int, default=None, metavar="PARAMS", help="Minimum parameter count required to quantize a layer (default: 256)")
+    g_cmp.add_argument("--layer-rules", default=None, metavar="RULES", help="Per-layer precision overrides, e.g. 'dec.*:3bit:rank=16|enc.*:2bit'")
+    g_cmp.add_argument("--embedding-rules", default=None, metavar="RULES", help="Per-embedding precision overrides")
+    g_cmp.add_argument("--protect", default=None, metavar="GLOBS", help="Comma-separated layer patterns to keep unquantized and unpruned")
+    g_cmp.add_argument("--no-shared-rotation", action="store_true", help="Disable sharing input Hadamard rotation across parallel linear layers")
+    g_cmp.add_argument("--no-error-compensation", action="store_true", help="Disable Hessian-guided quantization error compensation")
+    g_cmp.add_argument("--no-rotation", action="store_true", help="Disable Hadamard rotation before 1-3bit quantization")
 
     g_tgt = p.add_argument_group("Target & Budgets")
     g_tgt.add_argument("-O", "--opt-level", default="O3", metavar="LVL", help="Optimization preset: O0 | O1 | O2 | O3 | Os | Oz | none")
     g_tgt.add_argument("--goal", choices=("speed", "size", "balanced"), default="speed", help="Optimization objective")
     g_tgt.add_argument("--target", default="auto", help="Target hardware (auto | cpu | metal | cuda | <preset>)")
-    g_tgt.add_argument("--target-file", default=None, metavar="JSON", help="Custom target JSON from `kiri calibrate`")
+    g_tgt.add_argument("--target-file", default=None, metavar="JSON", help="Custom hardware profile JSON from `kiri calibrate`")
     g_tgt.add_argument("--size-budget", default=None, metavar="BUDGET", help="Target size for --precision auto (e.g. 0.25, 350MB, 1.2GB)")
     g_tgt.add_argument("--latency-budget", default=None, metavar="TIME", help="Target latency for --precision auto (e.g. 5ms, 500us)")
     g_tgt.add_argument("--batch-size", type=int, default=1, help="Expected tokens/rows per call for cost model")
-    g_tgt.add_argument("--threads", type=int, default=0, help="Max CPU worker threads for quantization (0=auto)")
+    g_tgt.add_argument("--threads", type=int, default=0, help="Max CPU worker threads for compression (0=auto)")
 
-    g_str = p.add_argument_group("Structural Optimization")
-    g_str.add_argument("--calib", default=None, metavar="PATH", help="Calibration stats .safetensors for accuracy-aware optimization")
-    g_str.add_argument("--fuse-siblings", action="store_true", help="Fuse sibling linears (Q/K/V, Gate/Up) before quantization")
-    g_str.add_argument("--prune-width", type=float, default=None, metavar="RATIO", help="Keep ratio of FFN/MLP width (e.g. 0.75)")
-    g_str.add_argument("--optimize-conv", action="store_true", help="Lower 1x1 Conv1d into fused/quantized Linear")
-    g_str.add_argument("--prune-conv", type=float, default=None, metavar="RATIO", help="Keep ratio of Conv1d hidden channels (e.g. 0.75)")
-    g_str.add_argument("--skip-blocks", type=float, default=None, metavar="RATIO", help="Skip residual blocks with relative change <= ratio")
-    g_str.add_argument("--keep-blocks", type=float, default=None, metavar="RATIO", help="RD fraction of residual blocks to keep (e.g. 0.8)")
-    g_str.add_argument("--no-const-fold", action="store_true", help="Disable constant-channel folding when --calib is given")
+    g_str = p.add_argument_group("Structural Optimization & Loop Folding")
+    g_str.add_argument("--calibration-data", default=None, metavar="PATH", help="Calibration stats .safetensors for accuracy-aware optimization")
+    g_str.add_argument("--fold-loops", action="store_true", help="Share weights across similar repeated transformer blocks via loop folding")
+    g_str.add_argument("--loop-min-similarity", type=float, default=None, metavar="COS", help="Minimum weight cosine similarity to fold a block into a loop (default: 0.75)")
+    g_str.add_argument("--loop-cluster-size", type=int, default=None, metavar="K", help="Maximum blocks sharing one loop base (default: 2)")
+    g_str.add_argument("--loop-max-distance", type=int, default=None, metavar="DIST", help="Maximum layer distance for non-adjacent loop matching (default: 1)")
+    g_str.add_argument("--merge-parallel-linears", action="store_true", help="Merge parallel linear layers sharing an input (e.g. Q/K/V, Gate/Up) before quantization")
+    g_str.add_argument("--keep-mlp-width", type=float, default=None, metavar="RATIO", help="Fraction of MLP/FFN hidden width to keep (e.g. 0.75)")
+    g_str.add_argument("--conv1x1-to-linear", action="store_true", help="Convert 1x1 Conv1d layers into quantized Linear layers")
+    g_str.add_argument("--keep-conv-channels", type=float, default=None, metavar="RATIO", help="Fraction of Conv1d hidden channels to keep (e.g. 0.75)")
+    g_str.add_argument("--drop-redundant-blocks", type=float, default=None, metavar="THRESH", help="Drop residual blocks whose relative output change is <= threshold")
+    g_str.add_argument("--keep-block-ratio", type=float, default=None, metavar="RATIO", help="Fraction of residual blocks to keep (e.g. 0.8)")
+    g_str.add_argument("--no-constant-folding", action="store_true", help="Disable folding constant activation channels when --calibration-data is given")
 
     g_dbg = p.add_argument_group("Debug & Output")
     g_dbg.add_argument("--passes", default=None, metavar="DSL", help="Custom comma-separated pass pipeline DSL")
@@ -535,7 +548,7 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
 
         kr = import_kiri_runtime()
         info["kiri_runtime_version"] = getattr(kr, "__version__", "?")
-        info["kiri_runtime_backends"] = list(kr.NativeSession.available_backends())
+        info["kiri_runtime_backends"] = list(kr.Session.available_backends())
         if hasattr(kr, "kernel_status"):
             info["kernel_status"] = kr.kernel_status()
     except Exception as exc:
@@ -617,12 +630,8 @@ def _cmd_list(args: argparse.Namespace) -> None:
         from kiri.kit import get_adapter
 
         ad = get_adapter(args.recipe)
-        opt = ad.optimizer()
         if args.show:
-            if opt is not None and args.show in opt.profiles:
-                _, pf = opt.get_profile(args.show, overrides=list(args.overrides or []))
-                data = pf.to_dict()
-            elif args.show in ad.profiles:
+            if args.show in ad.profiles:
                 data = dict(ad.profiles[args.show])
             else:
                 raise SystemExit(f"Unknown profile {args.show!r} for recipe {ad.name!r}; available: {ad.list_profiles()}")
@@ -631,27 +640,14 @@ def _cmd_list(args: argparse.Namespace) -> None:
             else:
                 con.print(Panel(json.dumps(data, indent=2, ensure_ascii=False), title=f"[cyan]{ad.name} :: {args.show}[/cyan]", border_style="cyan"))
             return
-        if args.pipeline:
-            if opt is not None and args.pipeline in opt.profiles:
-                _, pf = opt.get_profile(args.pipeline, overrides=list(args.overrides or []))
-                if args.as_json:
-                    _emit_json({"recipe": ad.name, "profile": args.pipeline, "pipeline": list(pf.pipeline)})
-                else:
-                    con.print(Panel(pf.describe_pipeline(), title=f"[cyan]{ad.name} :: {args.pipeline} pipeline[/cyan]", border_style="cyan"))
-                return
-            raise SystemExit(f"Profile {args.pipeline!r} on {ad.name!r} does not define a canonical Python Optimizer pipeline")
 
         names = ad.list_profiles()
         rows_p = []
         for pn in names:
             desc = ""
-            is_def = False
-            if opt is not None and pn in opt.profiles:
-                desc = opt.profiles[pn].description
-                is_def = (pn == opt.default_profile)
-            elif pn in ad.profiles and isinstance(ad.profiles[pn], Mapping):
+            if pn in ad.profiles and isinstance(ad.profiles[pn], Mapping):
                 desc = str(ad.profiles[pn].get("description", ""))
-            rows_p.append({"name": pn, "default": is_def, "description": desc})
+            rows_p.append({"name": pn, "default": pn == names[0], "description": desc})
         if args.as_json:
             _emit_json({"recipe": ad.name, "profiles": rows_p})
             return
@@ -715,14 +711,6 @@ def _cmd_list(args: argparse.Namespace) -> None:
         con.print(tbl)
         return
 
-    if what == "stages":
-        from kiri.optimizer.stages import CANONICAL_PIPELINE_ORDER, STAGE_REGISTRY, format_stage_registry
-
-        if args.as_json:
-            _emit_json([{"order": i + 1, "name": n, "phase": STAGE_REGISTRY[n].phase, "description": STAGE_REGISTRY[n].description} for i, n in enumerate(CANONICAL_PIPELINE_ORDER)])
-            return
-        con.print(Panel(format_stage_registry(), title="[cyan]Canonical 12-Stage Pipeline[/cyan]", border_style="blue"))
-
 
 def _cmd_info(args: argparse.Namespace) -> None:
     target = Path(args.target)
@@ -733,9 +721,9 @@ def _cmd_info(args: argparse.Namespace) -> None:
         wbytes = int(wpath.stat().st_size) if wpath.is_file() else 0
         backends: list[str] = []
         try:
-            from kiri_runtime import NativeSession
+            from kiri_runtime import Session
 
-            backends = list(NativeSession.available_backends())
+            backends = list(Session.available_backends())
         except Exception:
             pass
         from kiri.runner import detect_bundle_task
@@ -744,7 +732,7 @@ def _cmd_info(args: argparse.Namespace) -> None:
         info: dict[str, Any] = {
             "kind": "graph_ir",
             "task": task,
-            "version": g.get("version", 1),
+            "version": g.get("version", 2),
             "name": g.get("name", "?"),
             "graph_path": str(gpath),
             "weights_bytes": wbytes,
@@ -752,20 +740,12 @@ def _cmd_info(args: argparse.Namespace) -> None:
             "available_backends": backends,
             "functions": {},
         }
-        if "functions" in g:
-            for fname, fn in g["functions"].items():
-                info["functions"][fname] = {
-                    "ops": len(fn.get("ops", [])),
-                    "arena_bytes": int(fn.get("arena_bytes", 0)),
-                    "inputs": len(fn.get("inputs", [])),
-                    "outputs": len(fn.get("outputs", [])),
-                }
-        else:
-            info["functions"]["main"] = {
-                "ops": len(g.get("ops", [])),
-                "arena_bytes": int(g.get("arena_bytes", 0)),
-                "inputs": len(g.get("inputs", [])),
-                "outputs": len(g.get("outputs", [])),
+        for fname, fn in (g.get("functions") or {}).items():
+            info["functions"][fname] = {
+                "ops": len(fn.get("ops", [])),
+                "arena_bytes": int(fn.get("arena_bytes", 0)),
+                "inputs": len(fn.get("inputs", [])),
+                "outputs": len(fn.get("outputs", [])),
             }
         if args.as_json:
             _emit_json(info)
@@ -788,28 +768,9 @@ def _cmd_info(args: argparse.Namespace) -> None:
         con.print(tbl)
         return
 
-    from kiri.runtime import inspect as inspect_ckpt
-
-    ckpt_dir = target.parent if target.is_file() else target
-    info_ckpt = inspect_ckpt(ckpt_dir)
-    if args.as_json:
-        _emit_json(info_ckpt)
-        return
-
-    con = _make_console()
-    tbl = Table(title=f"Checkpoint v{info_ckpt.get('format_version', '?')}: {ckpt_dir}", box=box.ROUNDED, border_style="cyan", header_style="bold cyan")
-    tbl.add_column("Property", style="bold white")
-    tbl.add_column("Value", style="cyan")
-    tbl.add_row("Backend", str(info_ckpt.get("arch_backend", "?")))
-    tbl.add_row("Physical Size", _fmt_bytes(int(info_ckpt.get("total_size_bytes", 0))))
-    if "orig_params" in info_ckpt and "carved_params" in info_ckpt:
-        orig_p, carv_p = int(info_ckpt["orig_params"]), int(info_ckpt["carved_params"])
-        red = (1.0 - carv_p / max(1, orig_p)) * 100.0 if orig_p else 0.0
-        tbl.add_row("Parameters", f"{carv_p / 1e6:.2f}M / {orig_p / 1e6:.2f}M ({red:.1f}% reduced)")
-    tbl.add_row("Modules", str(int(info_ckpt.get("num_modules", 0))))
-    tbl.add_row("Tied Weights", str(int(info_ckpt.get("num_tied_weights", 0))))
-    tbl.add_row("Non-persistent Buffers", str(int(info_ckpt.get("num_non_persistent_buffers", 0))))
-    con.print(tbl)
+    raise FileNotFoundError(
+        f"Not a KIRI Graph IR bundle (missing kiri_graph.json): {target}"
+    )
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> None:
@@ -838,10 +799,15 @@ def _cmd_calibrate(args: argparse.Namespace) -> None:
 
 def _cmd_export(args: argparse.Namespace) -> None:
     import torch
-    from kiri.runtime import export_coreml, export_onnx, load
+    from kiri.kit import get_adapter
+    from kiri.runtime import export_coreml, export_onnx
 
     con = _make_console()
-    model = load(args.checkpoint, device="cpu", dtype=torch.float32)
+    ad = get_adapter(args.recipe)
+    eff_ckpt = args.ckpt if args.ckpt is not None else ad.default_ckpt
+    if not eff_ckpt:
+        raise SystemExit(f"kiri export {args.recipe!r} requires --ckpt <path> (no default_ckpt defined)")
+    model = ad.load(eff_ckpt)
     shape = tuple(int(x) for x in args.input_shape.split(","))
     ex = torch.ones(shape, dtype=torch.long) if args.input_dtype == "int64" else torch.randn(shape, dtype=torch.float32)
 
@@ -911,28 +877,18 @@ def _cmd_bench(args: argparse.Namespace) -> None:
         con.print(tbl)
         return
 
-    # Standalone checkpoint or ONNX benchmark
+    # Standalone ONNX benchmark
+    if not (target.is_file() and target.suffix == ".onnx"):
+        raise FileNotFoundError(
+            f"Target must be a KIRI Graph IR bundle (kiri_graph.json) or .onnx file: {target}"
+        )
     import torch
-    from kiri.runtime import bench_edge, export_onnx, load
+    from kiri.runtime import bench_edge
 
     shape = tuple(int(x) for x in args.input_shape.split(","))
     ex = torch.ones(shape, dtype=torch.long) if args.input_dtype == "int64" else torch.randn(shape, dtype=torch.float32)
     backends = tuple(b.strip() for b in args.backends.split(",") if b.strip())
-    if target.is_file() and target.suffix == ".onnx":
-        res = bench_edge(target, (ex,), backends=backends, iters=args.iters or 50)
-    else:
-        model = load(target, device="cpu", dtype=torch.float32)
-        baseline = load(args.baseline, device="cpu", dtype=torch.float32) if args.baseline else None
-        pt_backends = tuple(b for b in backends if b.lower().strip() != "onnxruntime")
-        want_ort = any(b.lower().strip() == "onnxruntime" for b in backends)
-        res = {}
-        if pt_backends:
-            res.update(bench_edge(model, (ex,), baseline_model=baseline, backends=pt_backends, iters=args.iters or 50))
-        if want_ort:
-            with tempfile.TemporaryDirectory(prefix="kiri_bench_onnx_") as tmpdir:
-                onnx_path = Path(tmpdir) / "model.onnx"
-                export_onnx(model, (ex,), onnx_path, verify=False)
-                res.update(bench_edge(onnx_path, (ex,), backends=("onnxruntime",), iters=args.iters or 50))
+    res = bench_edge(target, (ex,), backends=backends, iters=args.iters or 50)
     if args.as_json:
         _emit_json(res, out_path=args.out)
         return
@@ -956,9 +912,9 @@ def _cmd_opt(args: argparse.Namespace) -> None:
         if args.target_file:
             tj = json.loads(Path(args.target_file).read_text(encoding="utf-8"))
             eff_target = str(opt.register_target(tj))
-        if args.calib:
-            opt.load_pgo_file(args.calib)
-        pipeline = build_opt_pipeline(**_opt_kwargs_from_args(args), has_calib=bool(args.calib))
+        if args.calibration_data:
+            opt.load_pgo_file(args.calibration_data)
+        pipeline = build_opt_pipeline(**_opt_kwargs_from_args(args), has_calibration_data=bool(args.calibration_data))
         obj_map = {"speed": "latency", "latency": "latency", "size": "size", "balanced": "balanced"}
         rep = opt.optimize_files(
             gpath,
@@ -1006,7 +962,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
         load_bundle_doc,
         resolve_bundle_paths,
     )
-    from kiri_runtime import BundleSession
+    from kiri_runtime import Session
 
     bundle_dir, gpath = resolve_bundle_paths(args.bundle)
     doc = load_bundle_doc(gpath)
@@ -1014,7 +970,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     runner = get_runner(task)
     con = _make_console()
 
-    with BundleSession.load(gpath, weights_path=args.weights, device=args.device) as bs:
+    with Session.load(gpath, weights_path=args.weights, device=args.device) as bs:
         # Interactive LLM chat REPL
         want_chat = task == "llm" and (
             args.chat or (args.input is None and args.prompt is None and args.prompt_ids is None)
@@ -1205,8 +1161,8 @@ def _cmd_build(args: argparse.Namespace) -> None:
         runtime_device=args.device,
         goal=args.goal,
         batch_size=args.batch_size,
-        calib_path=args.calib,
-        collect_calib=args.collect_calib,
+        calibration_data=args.calibration_data,
+        collect_calibration=args.collect_calibration,
         verify=args.verify,
         bench=args.bench,
         verify_each=args.verify_each,
@@ -1274,7 +1230,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap = _RichArgumentParser(
         prog="kiri",
         description="Unified CLI for PyTorch compression, Graph IR optimization, verification, and benchmarking.",
-        epilog="Examples:\n  kiri doctor\n  kiri list recipes\n  kiri build <recipe> --ckpt <path> -o out --precision 4bit --fp16 --verify\n  kiri opt out/kiri_graph.json -o out_opt --size-budget 350MB --precision auto\n  kiri run out_opt \"hello\"\n  kiri bench out_opt --device auto --generate 32\n  kiri skills install --agent antigravity",
+        epilog="Examples:\n  kiri doctor\n  kiri list recipes\n  kiri build <recipe> --ckpt <path> -o out --precision 4bit --auto-fp16 --verify\n  kiri opt out/kiri_graph.json -o out_opt --size-budget 350MB --precision auto --fold-loops\n  kiri run out_opt \"hello\"\n  kiri bench out_opt --device auto --generate 32\n  kiri skills install --agent antigravity",
     )
     ap.add_argument("-V", "--version", action="version", version=f"kiri {getattr(kiri, '__version__', '?')}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1299,7 +1255,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     g_py.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VAL", help="Override profile setting (repeatable)")
     g_py.add_argument("--opt-device", choices=("auto", "cpu", "cuda", "mps"), default="auto", help="Device for PyTorch optimize/polish")
     g_py.add_argument("--eval", action="store_true", help="Run recipe task evaluation hook")
-    g_py.add_argument("--collect-calib", action="store_true", help="Collect calibration stats using recipe hooks")
+    g_py.add_argument("--collect-calibration", action="store_true", help="Collect calibration stats using recipe hooks")
     g_py.add_argument("--verify", action="store_true", help="Verify bundle parity against PyTorch")
     g_py.add_argument("--bench", action="store_true", help="Benchmark exported/optimized bundle")
     _add_opt_flags(p_bld)
@@ -1359,29 +1315,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     p_run.set_defaults(func=_cmd_run)
 
     # 4. bench
-    p_bnc = sub.add_parser("bench", help="Benchmark a Graph IR bundle, checkpoint, or ONNX model")
+    p_bnc = sub.add_parser("bench", help="Benchmark a Graph IR bundle or ONNX model")
     g_bnc = p_bnc.add_argument_group("Benchmark Options")
-    g_bnc.add_argument("target", help="Bundle directory, kiri_graph.json, checkpoint dir, or .onnx file")
+    g_bnc.add_argument("target", help="Bundle directory, kiri_graph.json, or .onnx file")
     g_bnc.add_argument("-w", "--weights", default=None, help="Optional path to model.safetensors (bundles)")
     g_bnc.add_argument("--device", choices=("auto", "cpu", "cuda", "metal"), default="auto", help="Runtime backend (bundles)")
     g_bnc.add_argument("--function", default=None, help="Function name for single-call benchmark (bundles)")
     g_bnc.add_argument("--seq-len", type=int, default=None, help="Override symbolic sequence dims (bundles)")
-    g_bnc.add_argument("--generate", type=int, default=0, help="Generate N tokens via BundleSession.generate()")
+    g_bnc.add_argument("--generate", type=int, default=0, help="Generate N tokens via Session.generate()")
     g_bnc.add_argument("--prompt", default="1,2,3,4", help="Comma-separated prompt token IDs for --generate")
     g_bnc.add_argument("--warmup", type=int, default=None, help="Warmup iterations")
     g_bnc.add_argument("--iters", type=int, default=None, help="Measured iterations")
-    g_bnc.add_argument("--backends", default="auto", help="Comma-separated edge backends (checkpoints / ONNX)")
-    g_bnc.add_argument("--baseline", default=None, help="Baseline checkpoint for comparison (checkpoints)")
-    g_bnc.add_argument("--input-shape", default="1,16", help="Dummy input shape (checkpoints / ONNX)")
-    g_bnc.add_argument("--input-dtype", choices=("float32", "int64"), default="float32", help="Dummy input dtype (checkpoints / ONNX)")
+    g_bnc.add_argument("--backends", default="auto", help="Comma-separated edge backends (ONNX)")
+    g_bnc.add_argument("--input-shape", default="1,16", help="Dummy input shape (ONNX)")
+    g_bnc.add_argument("--input-dtype", choices=("float32", "int64"), default="float32", help="Dummy input dtype (ONNX)")
     g_bnc.add_argument("-o", "--out", default=None, metavar="PATH", help="Write benchmark JSON report to path")
     g_bnc.add_argument("--json", dest="as_json", action="store_true", help="Emit clean ANSI-free JSON output")
     p_bnc.set_defaults(func=_cmd_bench)
 
     # 4. export
-    p_exp = sub.add_parser("export", help="Export a standalone checkpoint to ONNX or CoreML")
+    p_exp = sub.add_parser("export", help="Export a model recipe/adapter to ONNX or CoreML")
     g_exp = p_exp.add_argument_group("Export Options")
-    g_exp.add_argument("checkpoint", help="Path to standalone KIRI checkpoint directory")
+    g_exp.add_argument("recipe", help="Recipe name or .py ModelAdapter file")
+    g_exp.add_argument("--ckpt", default=None, help="Source model checkpoint path (optional if recipe defines default_ckpt)")
     g_exp.add_argument("--format", choices=("onnx", "coreml"), required=True, help="Target export format")
     g_exp.add_argument("-o", "--out", required=True, help="Output file/package path")
     g_exp.add_argument("--input-shape", default="1,16", help="Dummy input shape")
@@ -1395,19 +1351,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     p_exp.set_defaults(func=_cmd_export)
 
     # 5. info
-    p_inf = sub.add_parser("info", help="Inspect a Graph IR bundle or KIRI checkpoint")
-    p_inf.add_argument("target", help="Bundle directory, kiri_graph.json, or checkpoint directory")
+    p_inf = sub.add_parser("info", help="Inspect a Graph IR bundle")
+    p_inf.add_argument("target", help="Bundle directory or kiri_graph.json")
     p_inf.add_argument("--json", dest="as_json", action="store_true", help="Emit clean ANSI-free JSON output")
     p_inf.set_defaults(func=_cmd_info)
 
     # 6. list
-    p_lst = sub.add_parser("list", help="List recipes, profiles, compiler passes, hardware targets, or stages")
-    p_lst.add_argument("what", choices=("recipes", "profiles", "passes", "targets", "stages"), help="Resource to list")
+    p_lst = sub.add_parser("list", help="List recipes, profiles, compiler passes, or hardware targets")
+    p_lst.add_argument("what", choices=("recipes", "profiles", "passes", "targets"), help="Resource to list")
     p_lst.add_argument("recipe", nargs="?", default=None, help="Recipe name or .py file (required for `profiles`)")
     p_lst.add_argument("--domain", choices=("model", "bridge", "graph"), default=None, help="Filter passes by domain")
     p_lst.add_argument("--show", default=None, metavar="PROFILE", help="Show full configuration of one profile")
-    p_lst.add_argument("--pipeline", default=None, metavar="PROFILE", help="Show planned canonical pipeline of one profile")
-    p_lst.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VAL", help="Override profile setting for --show / --pipeline")
     p_lst.add_argument("--json", dest="as_json", action="store_true", help="Emit clean ANSI-free JSON output")
     p_lst.set_defaults(func=_cmd_list)
 

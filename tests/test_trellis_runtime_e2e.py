@@ -1,4 +1,4 @@
-"""End-to-end KIRI-Trellis v1 runtime tests (`kiri.Recipe` -> export -> `kiri-runtime`)."""
+"""End-to-end KIRI-Trellis runtime tests (`kiri.Recipe` -> export -> `kiri-runtime`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import kiri
-from kiri_runtime.ir.bundle import BundleSession
+from kiri_runtime import Session
 from kiri_runtime.kernels._build import find_native_runtime_lib
 from kiri_runtime.kernels import cpu_backend
 
@@ -73,10 +73,10 @@ def test_trellis_recipe_export_and_cpu_parity(tmp_path: Path) -> None:
     )
     assert report is not None
 
-    sess = BundleSession.load(out_dir, device="cpu")
+    sess = Session.load(out_dir, device="cpu")
     y_rt = sess.call("main", {"x": x_test.numpy()})["y"]
     max_err = float(np.max(np.abs(y_rt - y_ref)))
-    assert max_err < 1e-4, f"CPU BundleSession Trellis parity exceeded 1e-4: {max_err}"
+    assert max_err < 1e-4, f"CPU Session Trellis parity exceeded 1e-4: {max_err}"
 
     # Verify direct Python cpu_backend binding matches as well
     t1 = model.fc1
@@ -131,7 +131,7 @@ def test_trellis_sparse_outliers_cpu_export(tmp_path: Path) -> None:
         verify=True,
         runtime_device="cpu",
     )
-    sess = BundleSession.load(out_dir, device="cpu")
+    sess = Session.load(out_dir, device="cpu")
     y_rt = sess.call("main", {"x": x_test.numpy()})["y"]
     max_err = float(np.max(np.abs(y_rt - y_ref)))
     assert max_err < 1e-4, f"CPU sparse CSR Trellis parity exceeded 1e-4: {max_err}"
@@ -172,10 +172,10 @@ def test_trellis_recipe_metal_parity_if_available(tmp_path: Path) -> None:
         graph_opt="none",
         verify=False,
     )
-    sess = BundleSession.load(out_dir, device="metal")
+    sess = Session.load(out_dir, device="metal")
     y_rt = sess.call("main", {"x": x_test.numpy()})["y"]
     max_err = float(np.max(np.abs(y_rt - y_ref)))
-    assert max_err < 1e-3, f"Metal BundleSession Trellis parity exceeded 1e-3: {max_err}"
+    assert max_err < 1e-3, f"Metal Session Trellis parity exceeded 1e-3: {max_err}"
 
 
 def test_trellis_shared_fwht_graph_opt_and_parity(tmp_path: Path) -> None:
@@ -237,7 +237,7 @@ def test_trellis_shared_fwht_graph_opt_and_parity(tmp_path: Path) -> None:
             lib.kiri_available_backends.restype = ctypes.c_uint32
             if not (lib.kiri_available_backends() & (1 << 3)):
                 continue
-        sess = BundleSession.load(out_dir, device=dev)
+        sess = Session.load(out_dir, device=dev)
         y_rt = sess.call("main", {"x": x_test.numpy()})["y"]
         err = float(np.max(np.abs(y_rt - y_ref)))
         assert err < 1e-4, f"{dev} shared-fwht Trellis parity exceeded 1e-4: {err}"
@@ -301,6 +301,6 @@ def test_trellis_1bit_lrq_accuracy_and_runtime_export(tmp_path: Path) -> None:
             lib.kiri_available_backends.restype = ctypes.c_uint32
             if not (lib.kiri_available_backends() & (1 << 3)):
                 continue
-        sess = BundleSession.load(out_dir, device=dev)
+        sess = Session.load(out_dir, device=dev)
         y_rt = sess.call("main", {"x": x_test.numpy()})["y"]
         assert float(np.max(np.abs(y_rt - y_ref))) < 1e-4, f"{dev} LRQ parity failed"

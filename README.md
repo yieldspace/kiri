@@ -134,8 +134,8 @@ kiri list targets
 
 # Build (Zero-SGD C++23 optimization + parity check + benchmark)
 kiri build my_adapter.py --ckpt path/to/ckpt -o out_bundle \
-  --precision 4bit --embed-precision 2bit --scale-quant uint8_row \
-  --fp16 --verify --bench
+  --precision 4bit --embedding-precision 2bit --scale-format compact \
+  --auto-fp16 --verify --bench
 
 # Build with profile-driven PyTorch optimization + frozen-code polish
 kiri build my_recipe.py --ckpt path/to/ckpt -o out_bundle \
@@ -161,7 +161,7 @@ kiri bench out_opt --device auto --function main --seq-len 64
 
 ## Core Capabilities
 
-- **Quantization Modes**: `auto`, `keep`, `fp16`, `8bit`, `4bit`, `3bit`, `2.5bit`, `2bit`, `1.5bit`, and `1bit`, supporting Hessian-guided OBQ, sign-FWHT rotation, `uint8_row` scale compression (~50% smaller scale storage for `1bit`–`3bit` layers), low-rank residual recovery (`--residual-rank`), and entropy regularization (`--entropy-weight`).
+- **Quantization Modes**: `auto`, `keep`, `fp16`, `8bit`, `4bit`, `3bit`, `2.5bit`, `2bit`, `1.5bit`, and `1bit`, supporting Hessian-guided error compensation, Hadamard rotation, compact 8-bit scale storage (`--scale-format compact`, ~50% smaller scale storage for `1bit`–`3bit` layers), low-rank residual recovery (`--low-rank-residual`), and entropy regularization (`--entropy-weight`).
 - **C++23 Graph IR Optimizer (`engine/`)**: dead-code elimination, CSE, algebraic simplification, constant folding, width/conv pruning, residual block bypass, sibling linear fusion, shared FWHT hoisting, mixed-precision lowering, weight deduplication, and static arena planning.
 - **Cross-Residual Weight Sharing**: shares base weights across highly correlated submodules (`y = base(x) * alpha + delta(x)`) and encodes only a compact low-bit delta, deduplicated automatically on export.
 - **Validation-Guarded Frozen-Code Polish**: keeps discrete quantized codes frozen while refining scales, biases, norms, and small parameters with automatic rollback to the best held-out validation snapshot.

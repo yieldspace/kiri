@@ -192,7 +192,7 @@ class PgoProfile;
 class IRModule {
 public:
     std::string format = "kiri_graph_ir";
-    int version = 1;
+    int version = 2;
     std::string name = "kiri_model";
     std::string default_function = "main";
     std::vector<IRFunction> functions;

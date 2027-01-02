@@ -1,32 +1,26 @@
 """KIRI Lightweight Inference & Deployment Runtime (`kiri.runtime`).
 
-Delegates all inference layers, checkpoint loading/inspection, Graph IR sessions,
-cartridge vault, and fused kernel dispatch directly to `kiri_runtime` as the
-single source of truth. Keeps offline `save(...)`, `cast_unquantized_fp16(...)`,
-and edge exporters (`export_onnx`, `export_coreml`, `bench_edge`).
+Delegates all inference layers, unified Graph IR `Session`,
+Graph IR exporter (`export_kiri_bundle`), cartridge vault, and
+fused kernel dispatch directly to `kiri_runtime` as the single source of truth.
+Keeps `cast_unquantized_fp16(...)` and external edge exporters (`export_onnx`,
+`export_coreml`, `bench_edge`).
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Sequence
 
 import torch
 import torch.nn as nn
 
 from kiri_runtime import (
     AffineBypassFFN,
-    BaseWeightVault,
     BlockContract,
-    BundleSession,
-    CartridgeRuntime,
     CompactEmbedding,
     CompactLMHead,
     ConstantBranchModule,
     DeadBranchStub,
-    E8VQLinear,
-    E8VQSpec,
     FactorizedConv1d,
     FactorizedConv2d,
     FactorizedLinear,
@@ -36,8 +30,6 @@ from kiri_runtime import (
     LRQConv1d,
     LRQLinear,
     LengthRegulate,
-    NativeSession,
-    QuantConfig,
     QuantSpec,
     QuantizedConv1d,
     QuantizedEmbedding,
@@ -47,6 +39,7 @@ from kiri_runtime import (
     RoPE,
     SEED_VQ_PRESETS,
     STFT,
+    Session,
     SeedVQConv1d,
     SeedVQLinear,
     SeedVQSpec,
@@ -57,14 +50,8 @@ from kiri_runtime import (
     clear_shared_basis_cache,
     clear_vq_caches,
     export_kiri_bundle,
-    export_kiri_graph,
     fused_kernels_enabled,
-    inspect,
-    inspect_checkpoint,
     kernel_status,
-    load,
-    load_carved,
-    load_with_meta,
     materialize_vq_caches,
     merge_e8_2p0_nested,
     plan_static_arena,
@@ -78,29 +65,7 @@ from kiri_runtime import (
     split_e8_2p0_nested,
 )
 
-# Register kiri's checkpoint arch backends and compressed archive loader into
-# kiri_runtime.io.checkpoint, and expose offline save_carved.
-from kiri.checkpoint import save_carved
 from kiri.export import ExportReport, bench_edge, export_coreml, export_onnx
-
-
-def save(
-    model: nn.Module,
-    out_dir: str | Path,
-    *,
-    profile: Optional[Any] = None,
-    **kwargs: Any,
-) -> Path:
-    """Save a standalone KIRI checkpoint, optionally recording the optimizer `Profile` JSON."""
-    out_path = Path(out_dir)
-    save_carved(model, out_path, **kwargs)
-    if profile is not None:
-        prof_dict = profile.to_dict() if hasattr(profile, "to_dict") else dict(profile)
-        (out_path / "profile.json").write_text(
-            json.dumps(prof_dict, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-    return out_path
 
 
 def cast_unquantized_fp16(
@@ -127,27 +92,15 @@ def cast_unquantized_fp16(
 
 
 __all__ = [
-    "load",
-    "load_with_meta",
-    "save",
-    "inspect",
     "cast_unquantized_fp16",
-    "load_carved",
-    "save_carved",
-    "inspect_checkpoint",
-    "NativeSession",
-    "BundleSession",
-    "export_kiri_graph",
+    "Session",
     "export_kiri_bundle",
     "plan_static_arena",
     "SeedVQLinear",
     "SeedVQConv1d",
     "SeedVQSpec",
-    "E8VQLinear",
-    "E8VQSpec",
     "SEED_VQ_PRESETS",
     "QuantSpec",
-    "QuantConfig",
     "QuantizedLinear",
     "QuantizedConv1d",
     "QuantizedEmbedding",
@@ -192,6 +145,4 @@ __all__ = [
     "export_onnx",
     "export_coreml",
     "bench_edge",
-    "BaseWeightVault",
-    "CartridgeRuntime",
 ]

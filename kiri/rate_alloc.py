@@ -151,19 +151,16 @@ def _make_e8_spec_for_layer(
     ecvq_lambda: float = 0.0,
     salt_str: str = "",
 ) -> SeedVQSpec:
-    canon = _normalize_mode(mode)
-    use_fwht, fbs = _resolve_fwht_block_size(in_features, fwht_block_size)
-    salt = (abs(hash(salt_str)) % 1_000_000) if salt_str else 0
-    return SeedVQSpec(
-        mode=_E8_INTERNAL_MODE[canon],
-        bits_per_block=_E8_BPB[canon],
+    from kiri.kit import _make_e8_spec
+
+    return _make_e8_spec(
+        _normalize_mode(mode),
         group_size=int(group_size),
-        use_fwht=use_fwht,
-        fwht_block_size=fbs,
-        fwht_seed=salt,
-        layer_salt=salt,
+        fwht_block_size=int(fwht_block_size),
         scale_quant=str(scale_quant),
         ecvq_lambda=float(ecvq_lambda),
+        in_features=int(in_features),
+        salt_str=salt_str,
     )
 
 

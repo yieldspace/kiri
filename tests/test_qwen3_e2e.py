@@ -12,7 +12,6 @@ import torch
 
 import kiri
 from kiri.cli import main as cli_main
-from kiri.optimizer import Optimizer, Profile
 from examples.qwen3.export import export_qwen3_bundle, verify_qwen3_bundle
 from examples.qwen3.model import Qwen3Config, Qwen3ForCausalLM
 
@@ -74,63 +73,34 @@ def test_qwen3_export_and_native_generate_parity(tmp_path: Path) -> None:
     assert bench_rep["total_run_alloc_count"] == 0
 
 
-def test_qwen3_unified_kiri_run_v2_end_to_end(tmp_path: Path) -> None:
-    """End-to-end `kiri.run` v2 lifecycle: Optimize -> post_optimize -> Export -> C++23 O3 -> Verify -> Bench."""
-    fast_prof = Profile.blank().with_target("auto").with_pipeline_dsl("fp16_pack")
+def test_qwen3_recipe_export_and_c23_opt_end_to_end(tmp_path: Path) -> None:
+    """End-to-end `kiri.Recipe` + `export_qwen3_bundle` + C++23 `KiriOptimizer` O3 + verify."""
     q_model = _make_tiny_qwen3(seed=919)
-    post_opt_called = []
-
-    def _q_post(m, _prof, _dev):
-        post_opt_called.append(True)
-        return m
-
-    q_opt = Optimizer(
-        name="tiny-qwen3-v2",
-        model=lambda dev: copy.deepcopy(q_model).to(dev).eval(),
-        calib=lambda teacher, device: [],
-        profiles={"fast": fast_prof},
-        default_profile="fast",
-        post_optimize=_q_post,
-        export_bundle=lambda m, d, activation_dtype="f32": export_qwen3_bundle(
-            m, d, max_seq_len=32, activation_dtype=activation_dtype
-        ),
-        verify_bundle=lambda m, d, device="auto": verify_qwen3_bundle(
-            m, d, prompt_ids=(1, 2, 3, 4), max_new_tokens=6, device=device
-        ),
-        bundle_bench_kwargs={"generate": 4, "prompt": "1,2,3,4", "warmup": 1, "iters": 2},
+    q_bundle = tmp_path / "qwen3_bundle"
+    calib = [torch.tensor([[1, 2, 3, 4]], dtype=torch.long)]
+    kiri.Recipe(q_model, name="tiny-qwen3").quantize(
+        default="4bit",
+        rules={"model.embed_tokens": "keep", "lm_head": "keep"},
+        group_size=16,
+        calibrate=lambda m: [m(b) for b in calib],
     )
-    q_bundle = tmp_path / "qwen3_v2_bundle"
-    q_report_path = tmp_path / "qwen3_v2_summary.json"
-    with redirect_stdout(io.StringIO()):
-        q_res = kiri.run(
-            q_opt,
-            [
-                "--profile", "fast",
-                "--no-eval",
-                "--out", str(tmp_path / "qwen_out"),
-                "--export-bundle", str(q_bundle),
-                "--graph-opt", "O3",
-                "--target", "auto",
-                "--runtime-device", "auto",
-                "--verify-bundle",
-                "--bench-bundle",
-                "--report-json", str(q_report_path),
-                "--quiet",
-            ],
+    export_qwen3_bundle(q_model.to("cpu").eval(), q_bundle, max_seq_len=32, activation_dtype="f32")
+    with kiri.KiriOptimizer() as opt:
+        rep = opt.optimize_files(
+            q_bundle / "kiri_graph.json",
+            weights_path=q_bundle / "model.safetensors",
+            out_dir=q_bundle,
+            pipeline="O3",
+            target="cpu",
+            verify_each=True,
         )
-    assert post_opt_called == [True]
-    assert (q_bundle / "v2_report.json").is_file()
-    assert q_report_path.is_file()
-    q_brep = q_res[0].bundle_report
-    assert q_brep is not None
-    assert q_brep["graph_opt"]["verified"] is True
-    assert q_brep["verify"]["exact_tokens"] is True
-    assert q_brep["verify"]["native_generate_match"] is True
-    assert q_brep["verify"]["total_run_alloc_count"] == 0
-    assert q_brep["bench"]["mode"] == "generate"
-    assert q_brep["bench"]["backend"] in ("cpu", "metal", "cuda")
-    assert q_brep["bench"]["median_ms"] > 0.0
-    assert q_brep["bench"]["total_run_alloc_count"] == 0
+    assert rep["verified"] is True
+    ver = verify_qwen3_bundle(
+        q_model, q_bundle, prompt_ids=(1, 2, 3, 4), max_new_tokens=6, device="auto"
+    )
+    assert ver["exact_tokens"] is True
+    assert ver["native_generate_match"] is True
+    assert ver["total_run_alloc_count"] == 0
 
 
 def test_model_adapter_and_kiri_build_end_to_end(tmp_path: Path) -> None:
@@ -181,9 +151,9 @@ class MiniAdapter(ModelAdapter):
             "--ckpt", "unused",
             "-o", str(out_dir),
             "--precision", "4bit",
-            "--min-quant-params", "64",
-            "--fuse-siblings",
-            "--fp16",
+            "--min-layer-size", "64",
+            "--merge-parallel-linears",
+            "--auto-fp16",
             "--target", "auto",
             "--device", "auto",
             "--verify",

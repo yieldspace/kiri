@@ -8,8 +8,8 @@ Covers:
       * Custom PyTorch Model pass with `requires` / `invalidates` inside `fixpoint(...)`
       * `guarded(...)` automatic PyTorch model rollback via C++23 `UnifiedOrchestrator`
   - Graph-domain Python callback pass inside C++23 `fixpoint(...)`
-  - Global multi-pass RD solver via `kiri.allocator.solve_multi_pass_rd` / `solve_rd`
-  - `export_optimized_graph(..., opt_level="O3")` + `kiri_runtime.NativeSession` parity
+  - Global multi-pass RD solver via `kiri.optimizer.solve_rd`
+  - `export_optimized_bundle(..., opt_level="O3")` + `kiri_runtime.Session` parity
   - `kiri passes`, `kiri targets`, and `kiri opt --list-passes` CLI
 """
 
@@ -26,18 +26,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kiri.allocator import solve_multi_pass_rd
 from kiri.cli import main as cli_main
 from kiri.optimizer import (
     KiriOptimizer,
-    Optimizer,
-    Passes,
-    Profile,
-    export_optimized_graph,
-    list_custom_stages,
-    register_custom_stage,
+    export_optimized_bundle,
     solve_rd,
-    unregister_custom_stage,
 )
 from kiri.roofline import (
     HARDWARE_PRESETS,
@@ -45,7 +38,7 @@ from kiri.roofline import (
     get_hardware_profile,
     register_hardware_profile,
 )
-from kiri_runtime import NativeSession
+from kiri_runtime import Session
 
 
 def test_unified_passes_targets_and_roofline_sync():
@@ -109,19 +102,26 @@ def test_unified_passes_targets_and_roofline_sync():
 def test_python_callback_pass_in_cpp_pipeline():
     graph = {
         "format": "kiri_graph_ir",
-        "version": 1,
+        "version": 2,
         "name": "py_cb_test",
-        "tensors": [
-            {"id": 0, "name": "x", "dtype": "f32", "shape": [1, 8]},
-            {"id": 1, "name": "t1", "dtype": "f32", "shape": [1, 8]},
-            {"id": 2, "name": "y", "dtype": "f32", "shape": [1, 8]},
-        ],
-        "inputs": [0],
-        "outputs": [2],
-        "ops": [
-            {"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 2.0}},
-            {"op": "scale", "inputs": [1], "outputs": [2], "weights": {}, "attrs": {"alpha": 0.5}},
-        ],
+        "default_function": "main",
+        "functions": {
+            "main": {
+                "name": "main",
+                "tensors": [
+                    {"id": 0, "name": "x", "dtype": "f32", "shape": [1, 8]},
+                    {"id": 1, "name": "t1", "dtype": "f32", "shape": [1, 8]},
+                    {"id": 2, "name": "y", "dtype": "f32", "shape": [1, 8]},
+                ],
+                "inputs": [0],
+                "outputs": [2],
+                "ops": [
+                    {"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 2.0}},
+                    {"op": "scale", "inputs": [1], "outputs": [2], "weights": {}, "attrs": {"alpha": 0.5}},
+                ],
+            }
+        },
+        "pipeline": {"type": "single", "function": "main"},
     }
 
     calls = []
@@ -143,111 +143,13 @@ def test_python_callback_pass_in_cpp_pipeline():
             verify_each=True,
         )
         res = out.graph_dict()
-        assert res["py_tagged"] is True
+        fn_res = res["functions"]["main"]
+        assert fn_res["py_tagged"] is True
         assert len(calls) == 2
         assert calls[0]["mode"] == "demo"
-        assert len(res["ops"]) == 0
+        assert len(fn_res["ops"]) == 0
         assert out.report["verified"] is True
     print("PASS: test_python_callback_pass_in_cpp_pipeline")
-
-
-def test_vertical_model_fixpoint_and_analysis_caching():
-    import torch
-    import torch.nn as nn
-
-    class ToyNet(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.fc1 = nn.Linear(8, 8)
-            self.fc2 = nn.Linear(8, 8)
-
-        def forward(self, x):
-            return self.fc2(torch.relu(self.fc1(x)))
-
-    seen = []
-
-    def bump_pass(model, prof):
-        n = getattr(model, "_bump_count", 0)
-        seen.append((n, prof.target))
-        if n == 0:
-            model._bump_count = 1
-            return model
-        return model
-
-    prof = (
-        Profile.blank()
-        .with_target("cpu_arm64")
-        .with_pipeline_dsl("fixpoint<max_iters=2>(constant_folding, bump_pass), fp16_pack")
-    )
-    opt = Optimizer(
-        name="vertical_fixpoint",
-        model=lambda: ToyNet(),
-        calib=lambda: [torch.randn(1, 4, 8)],
-        profiles={"dsl": prof},
-        default_profile="dsl",
-    )
-    opt.register_pass("bump_pass", bump_pass, requires=("raw_sites",), phase="custom")
-    res = opt.optimize("dsl", device="cpu", run_eval=False, verbose=False)
-    assert seen, "Expected custom model pass bump_pass to execute inside C++23 fixpoint"
-    assert res.stage_reports, "Expected populated stage reports from vertical C++23 run"
-    assert any(r.name == "custom:bump_pass" for r in res.stage_reports)
-    # Second iteration of raw_sites inside fixpoint should hit cache
-    hits = res.stage_reports[-1].details.get("analysis_hits", 0)
-    assert hits >= 1, f"Expected analysis cache hit, got {res.stage_reports[-1].details}"
-    print(f"PASS: test_vertical_model_fixpoint_and_analysis_caching (hits={hits})")
-
-
-def test_vertical_guarded_rollback():
-    import torch
-    import torch.nn as nn
-
-    class SimpleM(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.fc = nn.Linear(8, 8)
-
-        def forward(self, x):
-            return self.fc(x)
-
-    def bad_pass(model, _prof):
-        with torch.no_grad():
-            model.fc.weight.mul_(50.0)
-            model.fc.bias.add_(25.0)
-        return model
-
-    torch.manual_seed(7)
-    ref_model = SimpleM().eval()
-    ref_w = ref_model.fc.weight.detach().clone()
-    ref_b = ref_model.fc.bias.detach().clone()
-    calib = [torch.randn(2, 8)]
-
-    def make_model():
-        m = SimpleM().eval()
-        m.load_state_dict({"fc.weight": ref_w.clone(), "fc.bias": ref_b.clone()})
-        return m
-
-    prof = (
-        Profile.blank()
-        .with_target("cpu_arm64")
-        .with_pipeline_dsl("guarded(bad_pass)")
-    )
-    opt = Optimizer(
-        name="vertical_guard",
-        model=make_model,
-        calib=lambda: calib,
-        profiles={"guard": prof},
-        default_profile="guard",
-    )
-    opt.register_pass("bad_pass", bad_pass, is_lossy=True, phase="custom")
-    res = opt.optimize("guard", device="cpu", run_eval=False, verbose=False)
-    assert torch.allclose(res.zero_sgd_model.fc.weight, ref_w), "Expected guarded rollback to restore fc.weight!"
-    assert torch.allclose(res.zero_sgd_model.fc.bias, ref_b), "Expected guarded rollback to restore fc.bias!"
-    assert any(r.name == "custom:bad_pass" for r in res.stage_reports)
-    assert any(
-        r.name == "custom:bad_pass" and (r.status == "rolled_back" or r.details.get("rolled_back"))
-        for r in res.stage_reports
-    ), f"Expected rolled_back in {res.stage_reports}"
-    print("PASS: test_vertical_guarded_rollback")
 
 
 def test_global_rd_solver():
@@ -272,8 +174,7 @@ def test_global_rd_solver():
         },
     ]
     sol = solve_rd(sites, objective="latency", budget_cost=15.0)
-    sol2 = solve_multi_pass_rd(sites, objective="latency", budget_cost=15.0)
-    assert sol["feasible"] is True and sol2 == sol
+    assert sol["feasible"] is True
     assert sol["total_cost"] <= 15.0 + 1e-9
     assert sol["selected_option_ids"] == {"blk0": "affine", "blk1": "affine"}
     print("PASS: test_global_rd_solver")
@@ -305,12 +206,10 @@ def test_export_optimized_graph_o3_parity():
         ref = model(x).numpy()
 
     with tempfile.TemporaryDirectory(prefix="kiri_o3_test_") as td:
-        info = export_optimized_graph(
-            model,
-            x,
+        info = export_optimized_bundle(
+            {"main": {"model": model, "example_inputs": x, "input_names": ["x"], "output_names": ["y"]}},
             td,
-            input_names=["x"],
-            output_names=["y"],
+            name="tiny_block",
             opt_level="O3",
             opt_target="apple_m4_cpu",
             opt_batch=4,
@@ -319,7 +218,7 @@ def test_export_optimized_graph_o3_parity():
         assert rep["verified"] is True
         assert rep["after"]["op_count"] < rep["before"]["op_count"]
 
-        with NativeSession.load(info["graph_path"], info["weights_path"]) as sess:
+        with Session.load(info["graph_path"], info["weights_path"]) as sess:
             out = sess.run({"x": x.numpy()})["y"]
             stats = sess.arena_stats()
             assert stats["run_alloc_count"] == 0
@@ -340,10 +239,7 @@ def test_export_optimized_graph_o3_parity():
         )
 
 
-def test_profile_custom_stage_and_cli():
-    import torch
-    import torch.nn as nn
-
+def test_cli_passes_and_targets():
     buf = io.StringIO()
     with redirect_stdout(buf):
         cli_main(["list", "passes"])
@@ -359,44 +255,7 @@ def test_profile_custom_stage_and_cli():
     with redirect_stdout(buf3):
         cli_main(["list", "passes", "--json"])
     assert "fuse-linear-act" in buf3.getvalue()
-
-    p = Profile.release().with_target("apple_m4_cpu", batch_tokens=16).with_graph_opt("O3")
-    assert p.target == "apple_m4_cpu"
-    assert p.cost_metric == "latency_us"
-    assert p.graph_opt_level == "O3"
-    p2 = p.apply_cli_overrides(["target=rtx_5090", "pipeline_dsl=fixpoint(dce,cse),arena-plan"])
-    assert p2.target == "rtx_5090"
-    assert p2.pipeline_dsl == "fixpoint(dce,cse),arena-plan"
-
-    seen = []
-
-    def my_stage(model, prof):
-        seen.append(prof.target)
-        return model
-
-    register_custom_stage("my_hook", my_stage, after="circuit_carving", description="test hook")
-    assert any(s.name == "my_hook" for s in list_custom_stages())
-
-    class M(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.fc = nn.Linear(8, 8)
-
-        def forward(self, x):
-            return self.fc(x)
-
-    opt = Optimizer(
-        name="smoke",
-        model=lambda: M(),
-        calib=lambda: [torch.randn(1, 4, 8)],
-        profiles={"custom": Profile.blank().with_target("cpu_arm64").with_custom_stage("my_hook")},
-        default_profile="custom",
-    )
-    res = opt.optimize("custom", device="cpu", run_eval=False, verbose=False)
-    assert seen == ["cpu_arm64"]
-    assert any(r.name == "custom:my_hook" and r.status == "executed" for r in res.stage_reports)
-    unregister_custom_stage("my_hook")
-    print("PASS: test_profile_custom_stage_and_cli")
+    print("PASS: test_cli_passes_and_targets")
 
 
 def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
@@ -439,11 +298,11 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
             model, x_test, calib, td,
             const_fold=True, quant_mode=None, target="apple_m4_cpu", batch_tokens=6,
         )
-        g = json.loads(Path(info["graph_path"]).read_text())
+        g = json.loads(Path(info["graph_path"]).read_text())["functions"]["main"]
         up_op = next(o for o in g["ops"] if "ffn_up.weight" in o.get("weights", {}).get("weight", ""))
         up_out_shape = g["tensors"][up_op["outputs"][0]]["shape"]
         assert up_out_shape[-1] == 60, f"Expected 64->60 folded width, got {up_out_shape}"
-        with NativeSession.load(info["graph_path"], info["weights_path"]) as sess:
+        with Session.load(info["graph_path"], info["weights_path"]) as sess:
             out = sess.run({list(sess.input_names)[0]: x_test.numpy()})
             y = next(iter(out.values()))
             max_err = float(np.max(np.abs(y - ref)))
@@ -476,7 +335,7 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
             assert rep["verified"] is True, f"{mode}: report not verified"
             w_bytes = Path(info["weights_path"]).stat().st_size
             ratio = base_bytes / max(1, w_bytes)
-            g = json.loads(Path(info["graph_path"]).read_text())
+            g = json.loads(Path(info["graph_path"]).read_text())["functions"]["main"]
             op_names = {o["op"] for o in g["ops"]}
             if mode == "w8":
                 assert "w8_linear" in op_names
@@ -484,7 +343,7 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
                 assert "w4_linear" in op_names
             elif mode == "e8_2p0":
                 assert "e8_linear" in op_names
-            with NativeSession.load(info["graph_path"], info["weights_path"]) as sess:
+            with Session.load(info["graph_path"], info["weights_path"]) as sess:
                 out = sess.run({list(sess.input_names)[0]: x_test.numpy()})
                 y = next(iter(out.values()))
                 rel_err = float(np.linalg.norm(y - ref) / max(1e-6, ref_norm))
@@ -506,7 +365,7 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
             batch_tokens=6,
         )
         assert info["compiler_report"]["verified"] is True
-        with NativeSession.load(info["graph_path"], info["weights_path"]) as sess:
+        with Session.load(info["graph_path"], info["weights_path"]) as sess:
             out = sess.run({list(sess.input_names)[0]: x_test.numpy()})
             y = next(iter(out.values()))
             assert np.all(np.isfinite(y))
@@ -519,23 +378,23 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
         raw_dir = Path(td) / "raw"
         out_dir = Path(td) / "opt"
         from kiri.optimizer import collect_graph_pgo
-        from kiri_runtime import export_kiri_graph
+        from kiri_runtime import export_kiri_bundle
         pgo_path = raw_dir / "pgo.safetensors"
         collect_graph_pgo(model, calib, pgo_path)
-        exp = export_kiri_graph(model, x_test, raw_dir)
+        exp = export_kiri_bundle({"main": {"model": model, "example_inputs": x_test}}, raw_dir)
         cp = subprocess.run(
             [
                 str(kiri_opt), exp["graph_path"],
                 "-w", exp["weights_path"],
-                "--pgo", str(pgo_path),
-                "--quant", "e8_2p0",
+                "--calibration-data", str(pgo_path),
+                "--precision", "2bit",
                 "-O3", "-o", str(out_dir),
                 "--verify-each",
             ],
             capture_output=True, text=True, check=True,
         )
         assert "verified=ok" in cp.stdout, cp.stdout
-        with NativeSession.load(out_dir / "kiri_graph.json", out_dir / "model.safetensors") as sess:
+        with Session.load(out_dir / "kiri_graph.json", out_dir / "model.safetensors") as sess:
             out = sess.run({list(sess.input_names)[0]: x_test.numpy()})
             y = next(iter(out.values()))
             assert np.all(np.isfinite(y))
@@ -543,12 +402,12 @@ def test_pgo_frontend_graph_const_fold_width_carve_and_quant():
         print(f"PASS: standalone kiri-opt CLI ({cp.stdout.strip()})")
 
 
-def test_cpp23_e8_lrq_rules_and_multifn_v2():
+def test_cpp23_e8_lrq_rules_and_multifn():
     import json
     import torch
     import torch.nn as nn
     from kiri.optimizer import optimize_exported_bundle, collect_graph_pgo
-    from kiri_runtime import export_kiri_bundle, BundleSession
+    from kiri_runtime import export_kiri_bundle, Session
 
     class DualNet(nn.Module):
         def __init__(self, d=32):
@@ -615,7 +474,7 @@ def test_cpp23_e8_lrq_rules_and_multifn_v2():
             assert op0_1["op"] == "linear", "Glob rule head.*:fp16 must keep head dense!"
             if lrq_rank > 0:
                 assert "lrq_u" in op0_0["weights"] and op0_0["weights"]["lrq_u"] == op1_0["weights"]["lrq_u"]
-            with BundleSession.load(tdp / "kiri_graph.json", tdp / "model.safetensors") as bs:
+            with Session.load(tdp / "kiri_graph.json", tdp / "model.safetensors") as bs:
                 y0 = bs.call("fn0", {"x": x.numpy()})["y"]
                 assert bs.get_session("fn0").arena_stats()["run_alloc_count"] == 0
                 return float(np.linalg.norm(y0 - ref0))
@@ -623,7 +482,7 @@ def test_cpp23_e8_lrq_rules_and_multifn_v2():
     err_no_lrq = _run_case(0)
     err_lrq = _run_case(8)
     assert err_lrq < err_no_lrq, f"Expected LRQ(8) ({err_lrq:.4f}) < LRQ(0) ({err_no_lrq:.4f})"
-    print(f"PASS: test_cpp23_e8_lrq_rules_and_multifn_v2 (err {err_no_lrq:.4f} -> {err_lrq:.4f})")
+    print(f"PASS: test_cpp23_e8_lrq_rules_and_multifn (err {err_no_lrq:.4f} -> {err_lrq:.4f})")
 
 
 def test_multifn_cpp23_pgo_quant_and_bundle_session():
@@ -631,7 +490,7 @@ def test_multifn_cpp23_pgo_quant_and_bundle_session():
     import torch.nn as nn
     import torch.nn.functional as F
     from kiri.optimizer import collect_graph_pgo, optimize_exported_bundle
-    from kiri_runtime import BundleSession, export_kiri_bundle
+    from kiri_runtime import Session, export_kiri_bundle
 
     class StageA(nn.Module):
         def __init__(self, d=64):
@@ -712,7 +571,7 @@ def test_multifn_cpp23_pgo_quant_and_bundle_session():
         assert opt_bytes < raw_bytes, f"Expected weight shrinkage: {opt_bytes} >= {raw_bytes}"
 
         tx = np.random.default_rng(0).standard_normal((1, 8, 64)).astype(np.float32)
-        with BundleSession.load(opt_dir) as bs:
+        with Session.load(opt_dir) as bs:
             ya = bs.call("stage_a", {"x": tx})["y"]
             yb = bs.call("stage_b", {"x": ya})["y"]
             yc = bs.call("stage_c", {"x": yb})["y"]
@@ -765,10 +624,10 @@ def test_vertical_embed_mixed_conv1d_bypass_and_live_tti():
             mixed_precision=True,
         )
         assert res_lm["compiler_report"]["verified"] is True
-        gdoc = json.loads(Path(res_lm["graph_path"]).read_text(encoding="utf-8"))
+        gdoc = json.loads(Path(res_lm["graph_path"]).read_text(encoding="utf-8"))["functions"]["main"]
         ops_by_name = {op["op"]: op for op in gdoc["ops"]}
         assert "embedding" in ops_by_name and "w4_linear" in ops_by_name
-        with NativeSession.load(res_lm["graph_path"], res_lm["weights_path"]) as sess:
+        with Session.load(res_lm["graph_path"], res_lm["weights_path"]) as sess:
             out = sess.run({"ids": ids.numpy()})["logits"]
             assert out.shape == (1, 4, 64) and np.all(np.isfinite(out))
             assert sess.arena_stats()["run_alloc_count"] == 0
@@ -806,9 +665,9 @@ def test_vertical_embed_mixed_conv1d_bypass_and_live_tti():
             mixed_precision=True,
         )
         assert res_c["compiler_report"]["verified"] is True
-        gdoc = json.loads(Path(res_c["graph_path"]).read_text(encoding="utf-8"))
+        gdoc = json.loads(Path(res_c["graph_path"]).read_text(encoding="utf-8"))["functions"]["main"]
         assert not any(op["op"] == "conv1d" for op in gdoc["ops"]), f"Expected pointwise conv1d lowered: {gdoc['ops']}"
-        with NativeSession.load(res_c["graph_path"], res_c["weights_path"]) as sess:
+        with Session.load(res_c["graph_path"], res_c["weights_path"]) as sess:
             out = sess.run({"x": xc.numpy()})["y"]
             assert out.shape == ref_c.shape and np.all(np.isfinite(out))
             assert sess.arena_stats()["run_alloc_count"] == 0
@@ -826,10 +685,17 @@ def test_vertical_embed_mixed_conv1d_bypass_and_live_tti():
         kiri_opt_bin = Path(__file__).resolve().parents[1] / "engine" / "build" / "kiri-opt"
         dummy_ir = Path(td) / "g.json"
         dummy_ir.write_text(json.dumps({
-            "format": "kiri_graph_ir", "version": 1, "name": "cal_smoke",
-            "inputs": [0], "outputs": [1],
-            "tensors": [{"id": 0, "name": "x", "dtype": "f32", "shape": [1, 8]}, {"id": 1, "name": "y", "dtype": "f32", "shape": [1, 8]}],
-            "ops": [{"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 2.0}}],
+            "format": "kiri_graph_ir", "version": 2, "name": "cal_smoke",
+            "default_function": "main",
+            "functions": {
+                "main": {
+                    "name": "main",
+                    "inputs": [0], "outputs": [1],
+                    "tensors": [{"id": 0, "name": "x", "dtype": "f32", "shape": [1, 8]}, {"id": 1, "name": "y", "dtype": "f32", "shape": [1, 8]}],
+                    "ops": [{"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 2.0}}],
+                }
+            },
+            "pipeline": {"type": "single", "function": "main"},
         }), encoding="utf-8")
         proc = subprocess.run([str(kiri_opt_bin), str(dummy_ir), "--target-file", str(tjson)], capture_output=True, text=True, check=True)
         assert "target=test_cal_tmp" in proc.stdout
@@ -851,8 +717,8 @@ def test_vertical_embed_mixed_conv1d_bypass_and_live_tti():
             cli_main([
                 "opt", str(dummy_ir),
                 "--precision", "2bit",
-                "--embed-precision", "4bit",
-                "--fp16",
+                "--embedding-precision", "4bit",
+                "--auto-fp16",
                 "--goal", "speed",
                 "--target", "cpu",
             ])
@@ -879,7 +745,7 @@ def test_new_cli_speed_and_fusion_flags():
     import torch
     import torch.nn as nn
     from kiri.cli import main as cli_main
-    from kiri_runtime import export_kiri_graph, NativeSession
+    from kiri_runtime import export_kiri_bundle, Session
 
     class SiblingBlock(nn.Module):
         def __init__(self, d=64):
@@ -900,9 +766,9 @@ def test_new_cli_speed_and_fusion_flags():
         raw = Path(td) / "raw"
         out_cpp = Path(td) / "out_cpp"
         out_py = Path(td) / "out_py"
-        exp = export_kiri_graph(m, x, raw)
+        exp = export_kiri_bundle({"main": {"model": m, "example_inputs": x}}, raw)
 
-        # 1. C++23 kiri-opt with all new flags (--size-budget, --entropy-weight, --quant-effort, --fuse-siblings, --threads, --profile-passes)
+        # 1. C++23 kiri-opt with intuitive flags (--size-budget, --entropy-weight, --effort, --merge-parallel-linears, --fold-loops, --threads, --profile-passes)
         cp = subprocess.run(
             [
                 str(kiri_opt_bin), exp["graph_path"],
@@ -911,9 +777,12 @@ def test_new_cli_speed_and_fusion_flags():
                 "--precision", "auto",
                 "--size-budget", "0.35",
                 "--entropy-weight", "0.01",
-                "--quant-effort", "fast",
-                "--min-quant-params", "64",
-                "--fuse-siblings",
+                "--effort", "fast",
+                "--min-layer-size", "64",
+                "--scale-format", "compact",
+                "--merge-parallel-linears",
+                "--fold-loops",
+                "--loop-cluster-size", "2",
                 "--threads", "2",
                 "--profile-passes",
                 "--verify-each",
@@ -922,11 +791,11 @@ def test_new_cli_speed_and_fusion_flags():
         )
         assert "verified=ok" in cp.stdout, cp.stdout
         assert "Pass timing breakdown:" in cp.stderr, cp.stderr
-        g_cpp = json.loads((out_cpp / "kiri_graph.json").read_text())
+        g_cpp = json.loads((out_cpp / "kiri_graph.json").read_text())["functions"]["main"]
         lin_ops = [o for o in g_cpp["ops"] if o["op"].endswith("linear")]
-        assert len(lin_ops) == 1 and lin_ops[0]["attrs"].get("pgo_key") == "q.weight", g_cpp["ops"]
+        assert len(lin_ops) == 1 and lin_ops[0]["attrs"].get("pgo_key") == "main.q.weight", g_cpp["ops"]
 
-        # 2. Python `kiri opt` with matching new flags + --no-shared-fwht / --no-obq / --no-fwht / --keep-blocks
+        # 2. Python `kiri opt` with matching intuitive flags + --no-shared-rotation / --no-error-compensation / --no-rotation / --keep-block-ratio
         buf = io.StringIO()
         err_buf = io.StringIO()
         with redirect_stdout(buf):
@@ -938,12 +807,13 @@ def test_new_cli_speed_and_fusion_flags():
                     "-o", str(out_py),
                     "--precision", "2bit",
                     "--entropy-weight", "0.01",
-                    "--quant-effort", "fast",
-                    "--min-quant-params", "64",
-                    "--keep-blocks", "1.0",
-                    "--no-shared-fwht",
-                    "--no-obq",
-                    "--no-fwht",
+                    "--effort", "fast",
+                    "--min-layer-size", "64",
+                    "--scale-format", "compact",
+                    "--keep-block-ratio", "1.0",
+                    "--no-shared-rotation",
+                    "--no-error-compensation",
+                    "--no-rotation",
                     "--threads", "2",
                     "--profile-passes",
                     "--verify-each",
@@ -952,7 +822,7 @@ def test_new_cli_speed_and_fusion_flags():
         rep = json.loads(buf.getvalue())
         assert rep["verified"] is True
         assert "graph-quantize" in err_buf.getvalue()
-        with NativeSession.load(out_py / "kiri_graph.json", out_py / "model.safetensors") as sess:
+        with Session.load(out_py / "kiri_graph.json", out_py / "model.safetensors") as sess:
             y = next(iter(sess.run({list(sess.input_names)[0]: x.numpy()}).values()))
             assert np.all(np.isfinite(y))
             assert sess.arena_stats()["run_alloc_count"] == 0
@@ -969,7 +839,7 @@ if __name__ == "__main__":
     test_export_optimized_graph_o3_parity()
     test_profile_custom_stage_and_cli()
     test_pgo_frontend_graph_const_fold_width_carve_and_quant()
-    test_cpp23_e8_lrq_rules_and_multifn_v2()
+    test_cpp23_e8_lrq_rules_and_multifn()
     test_multifn_cpp23_pgo_quant_and_bundle_session()
     test_vertical_embed_mixed_conv1d_bypass_and_live_tti()
     test_new_cli_speed_and_fusion_flags()

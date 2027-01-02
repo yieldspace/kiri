@@ -195,6 +195,29 @@ def _configure_quant_lib_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.c_void_p,  # stream
     ]
     lib.kiri_cuda_refit_scales_cd_f32.restype = ctypes.c_int
+
+    lib.kiri_cuda_trellis_col_obq_f64.argtypes = [
+        ctypes.c_void_p,  # w_in
+        ctypes.c_void_p,  # L_diag
+        ctypes.c_void_p,  # K_mat
+        ctypes.c_void_p,  # g_diag
+        ctypes.c_void_p,  # col_perm
+        ctypes.c_void_p,  # lut
+        ctypes.c_void_p,  # w_work
+        ctypes.c_void_p,  # backptr_all
+        ctypes.c_int,     # n_out
+        ctypes.c_int,     # K
+        ctypes.c_int,     # L
+        ctypes.c_int,     # k_bits
+        ctypes.c_int,     # tile_n
+        ctypes.c_int,     # group_size
+        ctypes.c_double,  # rd_scale
+        ctypes.c_void_p,  # out_scales
+        ctypes.c_void_p,  # out_codes_packed
+        ctypes.c_void_p,  # out_u
+        ctypes.c_void_p,  # stream
+    ]
+    lib.kiri_cuda_trellis_col_obq_f64.restype = ctypes.c_int
     return lib
 
 
@@ -699,6 +722,98 @@ def refit_scales_cd_f32(
     _check_err(rc, "kiri_cuda_refit_scales_cd_f32")
 
 
+def trellis_col_obq_cuda(
+    w_in: torch.Tensor,
+    L_diag: Optional[torch.Tensor],
+    K_mat: Optional[torch.Tensor],
+    g_diag: Optional[torch.Tensor],
+    col_perm: Optional[torch.Tensor],
+    lut: torch.Tensor,
+    L: int,
+    k_bits: int,
+    tile_n: int,
+    group_size: int,
+    rd_scale: float,
+    code_bytes: int,
+    n_groups: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused CUDA Col-Trellis Viterbi + 1-col Reverse-Cholesky OBQ on GPU.
+
+    Uses NVRTC (`kiri_nvrtc_trellis_col_obq_f64`, zero-nvcc, 1-thread-per-state warp-shuffle
+    ping-pong kernel) when available, falling back to nvcc-compiled `kiri_cuda_trellis_col_obq_f64`.
+    """
+    try:
+        from kiri.kernels import cuda_trellis_nvrtc
+
+        if cuda_trellis_nvrtc.is_available():
+            return cuda_trellis_nvrtc.trellis_col_obq_nvrtc(
+                w_in, L_diag, K_mat, g_diag, col_perm, lut,
+                L, k_bits, tile_n, group_size, rd_scale, code_bytes, n_groups,
+            )
+    except Exception:
+        pass
+
+    dev = w_in.device
+    n_out, K = int(w_in.shape[0]), int(w_in.shape[1])
+    w_c = w_in.to(device=dev, dtype=torch.float64).contiguous()
+    lut_c = lut.to(device=dev, dtype=torch.float32).contiguous()
+    ld_c = L_diag.to(device=dev, dtype=torch.float64).contiguous() if L_diag is not None else None
+    km_c = K_mat.to(device=dev, dtype=torch.float64).contiguous() if K_mat is not None else None
+    gd_c = g_diag.to(device=dev, dtype=torch.float64).contiguous() if g_diag is not None else None
+    cp_c = col_perm.to(device=dev, dtype=torch.int32).contiguous() if col_perm is not None else None
+
+    n_tiles = (n_out + tile_n - 1) // tile_n
+    max_tile_steps = (tile_n + 1) // 2
+    num_states = 1 << (L - k_bits)
+
+    w_work = torch.empty((n_tiles, K, tile_n), dtype=torch.float64, device=dev)
+    backptr_all = torch.empty((n_tiles, max_tile_steps, num_states), dtype=torch.uint8, device=dev)
+    out_scales = torch.empty((n_out, n_groups), dtype=torch.float64, device=dev)
+    out_codes = torch.zeros(code_bytes, dtype=torch.uint8, device=dev)
+    out_u = torch.empty((n_out, K), dtype=torch.float64, device=dev)
+
+    lib = _get_quant_lib(dev)
+    if _SINGLE_GPU:
+        stream = torch.cuda.current_stream(dev).cuda_stream
+        rc = lib.kiri_cuda_trellis_col_obq_f64(
+            w_c.data_ptr(),
+            ld_c.data_ptr() if ld_c is not None else 0,
+            km_c.data_ptr() if km_c is not None else 0,
+            gd_c.data_ptr() if gd_c is not None else 0,
+            cp_c.data_ptr() if cp_c is not None else 0,
+            lut_c.data_ptr(),
+            w_work.data_ptr(),
+            backptr_all.data_ptr(),
+            n_out, K, int(L), int(k_bits), int(tile_n), int(group_size),
+            float(rd_scale),
+            out_scales.data_ptr(),
+            out_codes.data_ptr(),
+            out_u.data_ptr(),
+            stream,
+        )
+    else:
+        with torch.cuda.device(dev):
+            stream = torch.cuda.current_stream(dev).cuda_stream
+            rc = lib.kiri_cuda_trellis_col_obq_f64(
+                w_c.data_ptr(),
+                ld_c.data_ptr() if ld_c is not None else 0,
+                km_c.data_ptr() if km_c is not None else 0,
+                gd_c.data_ptr() if gd_c is not None else 0,
+                cp_c.data_ptr() if cp_c is not None else 0,
+                lut_c.data_ptr(),
+                w_work.data_ptr(),
+                backptr_all.data_ptr(),
+                n_out, K, int(L), int(k_bits), int(tile_n), int(group_size),
+                float(rd_scale),
+                out_scales.data_ptr(),
+                out_codes.data_ptr(),
+                out_u.data_ptr(),
+                stream,
+            )
+    _check_err(rc, "kiri_cuda_trellis_col_obq_f64")
+    return out_codes, out_scales, out_u
+
+
 __all__ = [
     "is_available",
     "cpp_std",
@@ -724,4 +839,5 @@ __all__ = [
     "obq_scalar_block_f32",
     "rtn_groupwise_f32",
     "refit_scales_cd_f32",
+    "trellis_col_obq_cuda",
 ]

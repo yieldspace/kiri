@@ -48,6 +48,9 @@ def test_help_surfaces_clean_names_and_zero_legacy_jargon() -> None:
                 assert cmd in txt
         if argv in (["build", "--help"], ["opt", "--help"]):
             assert "--precision" in txt and "2bit" in txt and "--json" in txt
+            assert "--fold-loops" in txt and "--scale-format" in txt and "--no-error-compensation" in txt
+            for legacy in ("--no-obq", "--no-fwht", "--scale-quant", "--fuse-siblings", "--prune-width", "--min-quant-params"):
+                assert legacy not in txt
 
 
 def test_doctor_rich_and_json() -> None:
@@ -80,24 +83,23 @@ def test_list_subcommands_rich_and_json() -> None:
     passes = json.loads(b.getvalue())
     assert passes and all(p["domain"] == "graph" for p in passes)
 
-    # targets & stages
-    for what in ("targets", "stages"):
-        b = io.StringIO()
-        with redirect_stdout(b):
-            cli_main(["list", what, "--json"])
-        assert json.loads(b.getvalue())
-
-    # profiles rich + show + pipeline
+    # targets
     b = io.StringIO()
     with redirect_stdout(b):
-        cli_main(["list", "profiles", "qwen3", "--show", "compact", "--set", "polish.steps=0", "--json"])
+        cli_main(["list", "targets", "--json"])
+    assert json.loads(b.getvalue())
+
+    # profiles rich + show
+    b = io.StringIO()
+    with redirect_stdout(b):
+        cli_main(["list", "profiles", "qwen3", "--show", "compact", "--json"])
     prof = json.loads(b.getvalue())
-    assert prof["polish"]["steps"] == 0
+    assert prof["default"] == "2bit"
 
     b = io.StringIO()
     with redirect_stdout(b):
-        cli_main(["list", "profiles", "qwen3", "--pipeline", "compact"])
-    assert "pipeline" in b.getvalue().lower()
+        cli_main(["list", "profiles", "qwen3"])
+    assert "hero" in b.getvalue() and "compact" in b.getvalue()
 
 
 def test_build_opt_info_bench_json_and_rich(tmp_path: Path) -> None:
@@ -155,7 +157,7 @@ class TinyRecipe(ModelAdapter):
     opt_dir = tmp_path / "bundle_opt"
     ob = io.StringIO()
     with redirect_stdout(ob):
-        cli_main(["opt", str(bundle), "-o", str(opt_dir), "--precision", "4bit", "--min-quant-params", "64", "--json"])
+        cli_main(["opt", str(bundle), "-o", str(opt_dir), "--precision", "4bit", "--min-layer-size", "64", "--json"])
     orep = json.loads(ob.getvalue())
     assert orep["verified"] is True
 
@@ -230,7 +232,7 @@ def test_run_tensor_and_llm_and_task_detection(tmp_path: Path) -> None:
     assert detect_bundle_task({"pipeline": {"type": "single"}, "functions": {"main": {}}}) == "tensor"
 
     # Generic tensor run + .npz save
-    from kiri_runtime import export_kiri_graph
+    from kiri_runtime import export_kiri_bundle
 
     class TinyMul(nn.Module):
         def __init__(self):
@@ -240,7 +242,11 @@ def test_run_tensor_and_llm_and_task_detection(tmp_path: Path) -> None:
             return self.proj(x)
 
     t_dir = tmp_path / "tensor_bundle"
-    export_kiri_graph(TinyMul().eval(), torch.randn(1, 4, 16), t_dir)
+    export_kiri_bundle(
+        {"main": {"model": TinyMul().eval(), "example_inputs": torch.randn(1, 4, 16), "input_names": ["x"], "output_names": ["y"]}},
+        t_dir,
+        name="tiny_mul",
+    )
     out_npz = tmp_path / "tensor_out.npz"
     tb = io.StringIO()
     with redirect_stdout(tb):

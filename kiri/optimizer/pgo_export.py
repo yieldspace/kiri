@@ -12,7 +12,7 @@ PyTorch's role is strictly reduced to:
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -274,52 +274,6 @@ def _format_rules_spec(rules: Mapping[str, Any]) -> str:
     return "|".join(entries)
 
 
-def profile_to_graph_dsl(prof: Any, *, has_pgo: bool = True) -> str:
-    """Translate a `Profile` into the canonical C++23 Graph IR pipeline DSL."""
-    if getattr(prof, "pipeline_dsl", None):
-        return str(prof.pipeline_dsl)
-
-    stages: List[str] = []
-    passes_cfg = getattr(prof, "passes", None)
-    if has_pgo and passes_cfg is not None and getattr(passes_cfg, "const_fold", False):
-        vr = float(getattr(passes_cfg, "const_var_ratio", 0.01))
-        stages.append(f"graph-const-fold<var_ratio={vr}>")
-
-    budget = float(getattr(prof, "budget", 1.0))
-    protect = list(getattr(prof, "protect", ()) or ())
-    if 0.0 < budget < 1.0:
-        wopts = [f"budget={budget:.6f}"]
-        if protect:
-            wopts.append("protect=" + ",".join(protect))
-        stages.append(f"graph-width-carve<{';'.join(wopts)}>")
-
-    quant = getattr(prof, "quant", None)
-    rules = getattr(prof, "rules", None) or {}
-    if quant is not None and getattr(quant, "enabled", False):
-        mode = str(getattr(quant, "ffn", "e8_2p0"))
-        gs = getattr(quant, "group_size", 128)
-        eff_gs = 128 if gs == "auto" else int(gs)
-        qopts = [
-            f"mode={mode}",
-            f"group_size={eff_gs}",
-            f"use_obq={1 if has_pgo else 0}",
-            f"use_fwht={1 if getattr(quant, 'use_fwht', True) else 0}",
-            f"lrq_rank={int(getattr(quant, 'lrq_rank', 0))}",
-            f"lrq_bits={int(getattr(quant, 'lrq_bits', 8))}",
-        ]
-        if rules:
-            rspec = _format_rules_spec(rules)
-            if rspec:
-                qopts.append(f"rules={rspec}")
-        if protect:
-            qopts.append("protect=" + ",".join(protect))
-        stages.append(f"graph-quantize<{';'.join(qopts)}>")
-
-    opt_lv = getattr(prof, "graph_passes", None) or getattr(prof, "graph_opt_level", None) or "O3"
-    stages.append(str(opt_lv))
-    return ",".join(stages)
-
-
 def optimize_exported_bundle(
     bundle_dir: Union[str, Path],
     *,
@@ -347,13 +301,13 @@ def optimize_exported_bundle(
     block_bypass_ratio: Optional[float] = None,
     block_bypass_keep_ratio: Optional[float] = None,
     target_json: Optional[Union[str, Path]] = None,
-    target: str = "apple_m4_cpu",
+    target: str = "auto",
     batch_tokens: int = 1,
     objective: str = "latency",
 ) -> Dict[str, Any]:
-    """Run C++23 `KiriOptimizer` over an already-exported Graph IR v1/v2 bundle."""
+    """Run C++23 `KiriOptimizer` over an already-exported Graph IR bundle."""
     import json as _json
-    from kiri.optimizer.native_engine import KiriOptimizer
+    from kiri.optimizer.native_engine import KiriOptimizer, resolve_auto_target
 
     src = Path(bundle_dir)
     dst = Path(out_dir) if out_dir is not None else src
@@ -424,7 +378,7 @@ def optimize_exported_bundle(
         stages.append(pipeline)
     full_dsl = ",".join(stages) if stages else "O3"
 
-    eff_target = target
+    eff_target = resolve_auto_target(target)
     with KiriOptimizer() as opt:
         if target_json is not None and Path(target_json).is_file():
             tj = _json.loads(Path(target_json).read_text(encoding="utf-8"))
@@ -472,7 +426,7 @@ def compile_torch_model(
     block_bypass_ratio: Optional[float] = None,
     block_bypass_keep_ratio: Optional[float] = None,
     target_json: Optional[Union[str, Path]] = None,
-    target: str = "apple_m4_cpu",
+    target: str = "auto",
     batch_tokens: int = 1,
     objective: str = "latency",
     forward_fn: Optional[Callable[[nn.Module, Any], Any]] = None,
@@ -482,9 +436,9 @@ def compile_torch_model(
     """One-call LLVM-style compilation: PyTorch -> PGO + raw Graph IR -> C++23 `KiriOptimizer`.
 
     Returns a dictionary containing `graph_path`, `weights_path`, `pgo_path`, `compiler_report`,
-    and `pipeline`, ready for immediate zero-alloc execution in `kiri_runtime.NativeSession`.
+    and `pipeline`, ready for immediate zero-alloc execution in `kiri_runtime.Session`.
     """
-    from kiri_runtime import export_kiri_graph
+    from kiri_runtime import export_kiri_bundle
 
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -499,7 +453,9 @@ def compile_torch_model(
         collect_output_stats=True,
     )
 
-    exp_info = export_kiri_graph(model, example_inputs, out_p, **export_kwargs)
+    exp_spec: Dict[str, Any] = {"model": model, "example_inputs": example_inputs, **export_kwargs}
+    fn_name = str(exp_spec.pop("name", "main"))
+    exp_info = export_kiri_bundle({fn_name: exp_spec}, out_p, name=fn_name)
     opt_res = optimize_exported_bundle(
         out_p,
         out_dir=out_p,
@@ -540,5 +496,4 @@ __all__ = [
     "collect_graph_pgo",
     "compile_torch_model",
     "optimize_exported_bundle",
-    "profile_to_graph_dsl",
 ]

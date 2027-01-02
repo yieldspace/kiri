@@ -152,7 +152,7 @@ def _materialize_quantized_for_export(model: nn.Module) -> Tuple[nn.Module, int]
     """Replace QuantizedLinear/QuantizedConv1d/SeedVQLinear with static FP32 nn.Linear/nn.Conv1d on an export clone (E-3)."""
     def _convert_leaf(mod: nn.Module) -> Optional[nn.Module]:
         cls_name = mod.__class__.__name__
-        if cls_name in {"QuantizedLinear", "SeedVQLinear", "E8VQLinear", "LRQLinear"} and hasattr(mod, "dequantize_weight"):
+        if cls_name in {"QuantizedLinear", "SeedVQLinear", "TrellisVQLinear", "LRQLinear"} and hasattr(mod, "dequantize_weight"):
             w = mod.dequantize_weight(dtype=torch.float32).detach()
             bias_src = getattr(mod, "bias", None)
             lin = nn.Linear(w.shape[1], w.shape[0], bias=(bias_src is not None), dtype=torch.float32)

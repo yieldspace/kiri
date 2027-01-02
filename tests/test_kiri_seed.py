@@ -25,8 +25,6 @@ from kiri.seed_vq import (
     C_J,
     C_P,
     C_S,
-    E8VQLinear,
-    E8VQSpec,
     U32_MASK,
     M1,
     M2,
@@ -235,8 +233,6 @@ def test_s3_e8_bijection_packing_and_zero_byte_footprint():
             assert torch.equal(unpacked, c), f"Pack/unpack failed for bits={bits}, B={b_cnt}"
 
     # Exact 0-byte footprint match on n_in in {1, 7, 13, 29, 129} across ALL 6 presets + ZERO codebook buffers
-    assert E8VQSpec is SeedVQSpec
-    assert E8VQLinear is SeedVQLinear
     for mode_name, spec in SEED_VQ_PRESETS.items():
         for n_in in (1, 7, 13, 29, 129):
             for n_out in (1, 11):

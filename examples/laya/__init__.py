@@ -1,4 +1,4 @@
-"""Pure-PyTorch Laya Typed-Decisions model, Graph IR v2 exporter, and KIRI recipe."""
+"""Pure-PyTorch Laya Typed-Decisions model, Graph IR exporter, and KIRI recipe."""
 
 from examples.laya.model import (
     QTYPES,

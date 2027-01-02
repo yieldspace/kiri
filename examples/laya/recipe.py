@@ -729,10 +729,6 @@ def optimize_laya_model(
 # ---------------------------------------------------------------------------
 
 
-def _is_kiri_ckpt(path: Path) -> bool:
-    return path.is_dir() and (path / "kiri_structure.json").is_file()
-
-
 @register_adapter
 class LayaRecipe(ModelAdapter):
     name = "laya"
@@ -746,10 +742,7 @@ class LayaRecipe(ModelAdapter):
         return LayaTokenizer.from_model_dir(p)
 
     def load(self, ckpt: Union[str, Path], **kwargs: Any) -> LayaDecisionModel:
-        p = Path(ckpt).expanduser()
-        if _is_kiri_ckpt(p):
-            return kiri.load(p, device="cpu")
-        return load_laya(p, device="cpu", dtype=torch.float32)
+        return load_laya(Path(ckpt).expanduser(), device="cpu", dtype=torch.float32)
 
     def optimize(
         self,

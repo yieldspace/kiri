@@ -27,39 +27,45 @@ void print_help() {
         << "  kiri-opt --list-passes\n"
         << "  kiri-opt --list-targets\n\n"
         << "Core Options:\n"
-        << "  -o, --out <dir>            Output directory for optimized bundle\n"
-        << "  -w, --weights <path>       Input model.safetensors (auto-detected if sibling)\n"
-        << "  -O0|-O1|-O2|-O3|-Os|-Oz    Optimization level (default: -O3)\n"
-        << "  --goal <mode>              speed | size | balanced (default: speed)\n"
-        << "  --target <name>            cpu | metal | cuda | rtx_5090 | apple_m4_metal | ...\n"
-        << "  --target-file <path>       Load calibrated target JSON from `kiri calibrate-target`\n"
-        << "  --batch-size <M>           Expected tokens per step for cost model (default: 1)\n"
-        << "  --threads <N>              Max CPU worker threads for quantization (default: auto)\n\n"
+        << "  -o, --out <dir>                   Output directory for optimized bundle\n"
+        << "  -w, --weights <path>              Input model.safetensors (auto-detected if sibling)\n"
+        << "  -O0|-O1|-O2|-O3|-Os|-Oz           Optimization level (default: -O3)\n"
+        << "  --goal <mode>                     speed | size | balanced (default: speed)\n"
+        << "  --target <name>                   cpu | metal | cuda | rtx_5090 | apple_m4_metal | ...\n"
+        << "  --target-file <path>              Load calibrated hardware profile JSON from `kiri calibrate`\n"
+        << "  --batch-size <M>                  Expected tokens per step for cost model (default: 1)\n"
+        << "  --threads <N>                     Max CPU worker threads for compression (default: auto)\n\n"
         << "Compression & Precision:\n"
-        << "  --precision <mode>         auto | fp16 | 8bit | 4bit | 3bit | 2.5bit | 2bit | 1.5bit | 1bit\n"
-        << "  --embed-precision <mode>   Same choices for embedding & tied lm_head\n"
-        << "  --size-budget <val>        Target size for --precision auto (e.g. 0.25, 350MB, 1.2GB)\n"
-        << "  --latency-budget <val>     Target latency for --precision auto (e.g. 5ms, 500us)\n"
-        << "  --fp16                     Auto FP16 activations/weights (keeps norms/softmax/I/O FP32)\n"
-        << "  --residual-rank <R>        Low-rank residual rank for accuracy recovery on 1-3bit (default: 0)\n"
-        << "  --entropy-weight <lambda>  Entropy regularization weight for 1-3bit E8 (default: 0.0)\n"
-        << "  --quant-effort <lvl>       fast | balanced | max (default: balanced)\n"
-        << "  --min-quant-params <N>     Minimum elements to quantize a layer (default: 256)\n"
-        << "  --layer-rules <spec>       Per-layer overrides, e.g. 'dec.*:3bit:rank=16|enc.*:2bit'\n"
-        << "  --protect <globs>          Comma-separated layer patterns to keep unquantized/unpruned\n"
-        << "  --group-size <N>           Quantization group size (default: 128)\n"
-        << "  --no-shared-fwht           Disable shared FWHT seed coordination across sibling linears\n"
-        << "  --no-obq                   Disable Hessian-guided OBQ error compensation\n"
-        << "  --no-fwht                  Disable FWHT rotation before E8 quantization\n\n"
-        << "Structural Optimization:\n"
-        << "  --calib <path>             Calibration stats .safetensors for accuracy-aware optimization\n"
-        << "  --prune-width <ratio>      Keep ratio of FFN/MLP width (e.g. 0.75)\n"
-        << "  --fuse-siblings            Fuse sibling linears (Q/K/V, Gate/Up) before quantization\n"
-        << "  --optimize-conv            Convert 1x1 Conv1d into fused/quantized Linear\n"
-        << "  --prune-conv <ratio>       Keep ratio of Conv1d hidden channels (e.g. 0.75)\n"
-        << "  --skip-blocks <ratio>      Skip redundant residual blocks with rel change <= ratio\n"
-        << "  --keep-blocks <ratio>      RD fraction of residual blocks to keep (e.g. 0.8)\n"
-        << "  --no-const-fold            Disable constant-channel folding when --calib is given\n\n"
+        << "  --precision <mode>                auto | fp16 | 8bit | 4bit | 3bit | 2.5bit | 2bit | 1.5bit | 1bit | trellis-1bit..3bit\n"
+        << "  --embedding-precision <mode>      Same choices for embedding & tied output head\n"
+        << "  --size-budget <val>               Target size for --precision auto (e.g. 0.25, 350MB, 1.2GB)\n"
+        << "  --latency-budget <val>            Target latency for --precision auto (e.g. 5ms, 500us)\n"
+        << "  --auto-fp16                       Auto FP16 activations/weights (keeps norms/softmax/I/O FP32)\n"
+        << "  --scale-format <fmt>              Scale format for 1-3bit layers: fp16 | compact (default: fp16)\n"
+        << "  --low-rank-residual <R>           Low-rank residual rank for accuracy recovery on 1-3bit (default: 0)\n"
+        << "  --entropy-weight <lambda>         Entropy penalty weight for smaller compressed archives (default: 0.0)\n"
+        << "  --effort <lvl>                    fast | balanced | max (default: balanced)\n"
+        << "  --min-layer-size <N>              Minimum parameters required to quantize a layer (default: 256)\n"
+        << "  --layer-rules <spec>              Per-layer overrides, e.g. 'dec.*:3bit:rank=16|enc.*:2bit'\n"
+        << "  --embedding-rules <spec>          Per-embedding precision overrides\n"
+        << "  --protect <globs>                 Comma-separated layer patterns to keep unquantized/unpruned\n"
+        << "  --group-size <N>                  Weights per quantization scale group (default: 128)\n"
+        << "  --no-shared-rotation              Disable sharing input Hadamard rotation across parallel linears\n"
+        << "  --no-error-compensation           Disable Hessian-guided quantization error compensation\n"
+        << "  --no-rotation                     Disable Hadamard rotation before 1-3bit quantization\n\n"
+        << "Structural Optimization & Loop Folding:\n"
+        << "  --calibration-data <path>         Calibration stats .safetensors for accuracy-aware optimization\n"
+        << "  --fold-loops                      Share weights across similar repeated transformer blocks\n"
+        << "  --loop-min-similarity <cos>       Min weight cosine similarity to fold a block (default: 0.75)\n"
+        << "  --loop-cluster-size <K>           Max blocks sharing one loop base (default: 2)\n"
+        << "  --loop-max-distance <D>           Max layer distance for non-adjacent loop matching (default: 1)\n"
+        << "  --merge-parallel-linears          Merge parallel linears sharing an input (Q/K/V, Gate/Up)\n"
+        << "  --keep-mlp-width <ratio>          Fraction of MLP/FFN hidden width to keep (e.g. 0.75)\n"
+        << "  --conv1x1-to-linear               Convert 1x1 Conv1d layers into quantized Linear layers\n"
+        << "  --keep-conv-channels <ratio>      Fraction of Conv1d hidden channels to keep (e.g. 0.75)\n"
+        << "  --drop-redundant-blocks <thresh>  Drop residual blocks with relative output change <= threshold\n"
+        << "  --keep-block-ratio <ratio>        Fraction of residual blocks to keep (e.g. 0.8)\n"
+        << "  --no-constant-folding             Disable folding constant channels when --calibration-data is given\n\n"
         << "Advanced / Debug:\n"
         << "  --passes <dsl>             Custom pass pipeline DSL, e.g. fixpoint(dce,cse),arena-plan\n"
         << "  --verify-each              Verify IR integrity after every pass\n"
@@ -145,6 +151,10 @@ int main(int argc, char** argv) {
     std::string scale_quant;
     std::string embed_rules;
     std::string target_json_path;
+    bool fold_loops = false;
+    std::string loop_min_similarity;
+    std::string loop_cluster_size;
+    std::string loop_max_distance;
     int threads = 0;
     bool mixed_precision = false;
     bool conv1d_opt = false;
@@ -195,61 +205,72 @@ int main(int argc, char** argv) {
         }
         if ((arg == "-w" || arg == "--weights") && i + 1 < argc) {
             weights_path = std::filesystem::path(argv[++i]);
-        } else if ((arg == "--calib" || arg == "--pgo") && i + 1 < argc) {
+        } else if (arg == "--calibration-data" && i + 1 < argc) {
             pgo_path = std::filesystem::path(argv[++i]);
-        } else if ((arg == "--prune-width" || arg == "--width-budget") && i + 1 < argc) {
+        } else if (arg == "--keep-mlp-width" && i + 1 < argc) {
             width_budget = argv[++i];
-        } else if ((arg == "--precision" || arg == "--quant") && i + 1 < argc) {
+        } else if (arg == "--precision" && i + 1 < argc) {
             quant_mode = argv[++i];
-        } else if ((arg == "--embed-precision" || arg == "--quant-embed") && i + 1 < argc) {
+        } else if (arg == "--embedding-precision" && i + 1 < argc) {
             quant_embed_mode = argv[++i];
-        } else if (arg == "--fp16" || arg == "--mixed-precision") {
+        } else if (arg == "--auto-fp16") {
             mixed_precision = true;
-        } else if (arg == "--optimize-conv" || arg == "--conv1d-opt") {
+        } else if (arg == "--conv1x1-to-linear") {
             conv1d_opt = true;
-        } else if ((arg == "--prune-conv" || arg == "--conv1d-budget") && i + 1 < argc) {
+        } else if (arg == "--keep-conv-channels" && i + 1 < argc) {
             conv1d_budget = argv[++i];
-        } else if ((arg == "--skip-blocks" || arg == "--block-bypass") && i + 1 < argc) {
+        } else if (arg == "--drop-redundant-blocks" && i + 1 < argc) {
             block_bypass_ratio = argv[++i];
-        } else if (arg == "--keep-blocks" && i + 1 < argc) {
+        } else if (arg == "--keep-block-ratio" && i + 1 < argc) {
             keep_blocks_ratio = argv[++i];
+        } else if (arg == "--fold-loops") {
+            fold_loops = true;
+        } else if (arg == "--loop-min-similarity" && i + 1 < argc) {
+            loop_min_similarity = argv[++i];
+        } else if (arg == "--loop-cluster-size" && i + 1 < argc) {
+            loop_cluster_size = argv[++i];
+        } else if (arg == "--loop-max-distance" && i + 1 < argc) {
+            loop_max_distance = argv[++i];
         } else if (arg == "--size-budget" && i + 1 < argc) {
             size_budget_str = argv[++i];
         } else if (arg == "--latency-budget" && i + 1 < argc) {
             latency_budget_str = argv[++i];
         } else if (arg == "--entropy-weight" && i + 1 < argc) {
             entropy_weight = argv[++i];
-        } else if (arg == "--quant-effort" && i + 1 < argc) {
+        } else if (arg == "--effort" && i + 1 < argc) {
             quant_effort = argv[++i];
-        } else if (arg == "--min-quant-params" && i + 1 < argc) {
+        } else if (arg == "--min-layer-size" && i + 1 < argc) {
             min_quant_params = argv[++i];
-        } else if (arg == "--scale-quant" && i + 1 < argc) {
-            scale_quant = argv[++i];
-        } else if (arg == "--embed-rules" && i + 1 < argc) {
+        } else if (arg == "--scale-format" && i + 1 < argc) {
+            std::string sf = argv[++i];
+            if (sf == "compact") scale_quant = "uint8_row";
+            else if (sf == "fp16" || sf == "f16") scale_quant = "f16";
+            else scale_quant = sf;
+        } else if (arg == "--embedding-rules" && i + 1 < argc) {
             embed_rules = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             threads = std::stoi(argv[++i]);
-        } else if (arg == "--fuse-siblings") {
+        } else if (arg == "--merge-parallel-linears") {
             fuse_siblings = true;
-        } else if (arg == "--no-shared-fwht") {
+        } else if (arg == "--no-shared-rotation") {
             no_shared_fwht = true;
-        } else if (arg == "--no-obq") {
+        } else if (arg == "--no-error-compensation") {
             no_obq = true;
-        } else if (arg == "--no-fwht") {
+        } else if (arg == "--no-rotation") {
             no_fwht = true;
         } else if (arg == "--profile-passes") {
             profile_passes = true;
-        } else if ((arg == "--target-file" || arg == "--target-json") && i + 1 < argc) {
+        } else if (arg == "--target-file" && i + 1 < argc) {
             target_json_path = argv[++i];
-        } else if ((arg == "--residual-rank" || arg == "--lrq-rank") && i + 1 < argc) {
+        } else if (arg == "--low-rank-residual" && i + 1 < argc) {
             lrq_rank = argv[++i];
-        } else if ((arg == "--layer-rules" || arg == "--rules") && i + 1 < argc) {
+        } else if (arg == "--layer-rules" && i + 1 < argc) {
             quant_rules = argv[++i];
         } else if (arg == "--protect" && i + 1 < argc) {
             protect_globs = argv[++i];
         } else if (arg == "--group-size" && i + 1 < argc) {
             group_size = argv[++i];
-        } else if (arg == "--no-const-fold") {
+        } else if (arg == "--no-constant-folding") {
             no_const_fold = true;
         } else if (arg == "--passes" && i + 1 < argc) {
             pipeline_dsl = argv[++i];
@@ -258,9 +279,9 @@ int main(int argc, char** argv) {
             if (pipeline_dsl == "Os" || pipeline_dsl == "Oz") objective = OptObjective::Size;
         } else if (arg == "--target" && i + 1 < argc) {
             target_name = argv[++i];
-        } else if ((arg == "--batch-size" || arg == "--batch") && i + 1 < argc) {
+        } else if (arg == "--batch-size" && i + 1 < argc) {
             batch_tokens = std::stoll(argv[++i]);
-        } else if ((arg == "--goal" || arg == "--objective") && i + 1 < argc) {
+        } else if (arg == "--goal" && i + 1 < argc) {
             std::string o = argv[++i];
             if (o == "size") objective = OptObjective::Size;
             else if (o == "balanced") objective = OptObjective::Balanced;
@@ -326,6 +347,14 @@ int main(int argc, char** argv) {
         prefix_dsl += "graph-block-bypass<" + bopts + ">,";
     }
     if (pgo_path && !no_const_fold) prefix_dsl += "graph-const-fold,";
+    if (fold_loops || !loop_min_similarity.empty() || !loop_cluster_size.empty() || !loop_max_distance.empty()) {
+        std::string lopts = "align_gauge=1;keep_own_norms=1;centroid=1";
+        if (!loop_min_similarity.empty()) lopts += ";min_cosine=" + loop_min_similarity;
+        if (!loop_cluster_size.empty()) lopts += ";max_cluster_size=" + loop_cluster_size;
+        if (!loop_max_distance.empty()) lopts += ";max_distance=" + loop_max_distance;
+        if (!protect_globs.empty()) lopts += ";protect=" + protect_globs;
+        prefix_dsl += "graph-loop-fold<" + lopts + ">,";
+    }
     if (!width_budget.empty()) {
         std::string wopts = "budget=" + width_budget;
         if (!protect_globs.empty()) wopts += ";protect=" + protect_globs;

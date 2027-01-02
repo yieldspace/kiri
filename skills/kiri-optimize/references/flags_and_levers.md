@@ -15,11 +15,11 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 | `fp16` | Dense IEEE FP16 | 16 | Fast matmul on GPU/Metal tensor cores; 2× smaller than FP32 | Near-lossless baseline for sensitive heads, boundary layers, or final decoder stages |
 | `8bit` | Symmetric integer group quant | ~8.1–8.25 | Fast unpack + integer/FP dot product; ~4× smaller than FP32 | Very low distortion; safe default for accuracy-critical projections |
 | `4bit` | Symmetric integer group quant | ~4.1–4.25 | Strong balance of fast integer decode and compact size | Standard high-quality choice for attention, boundary layers, and sensitive MLPs |
-| `3bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~3.1–3.25 | Hardware GEMM on CUDA/Metal (`M >= 16`); higher distortion headroom below `4bit` | Bridge between `4bit` and `2.5bit` for moderately sensitive linear/embedding layers |
-| `2.5bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.6–2.75 | Hardware GEMM on CUDA/Metal (`M >= 16`); strong rate-distortion balance | Workhorse mode for bulk intermediate MLP/FFN layers |
-| `2bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.1–2.25 | Very compact; benefits strongly from OBQ + Fisher allocation + polish | Error-tolerant bulk layers and large vocabulary embedding tables |
-| `1.5bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.6–1.75 | Fast CUDA split-K MMA (`M >= 16`) & Metal `simdgroup_float8x8`; strong at sub-2-bit | Secondary/bulk layers, mixed-rate anchor budget, aggressive compression |
-| `1bit` | **Col-Trellis v1** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.1–1.25 | Ultra-compact; Col-Trellis best paired with Fisher mixed-rate allocation or asymmetric OBQ | Ultra-compact bulk layers, heavily redundant weights, or `.cross_residual(...)` delta branches |
+| `3bit` | **Col-Trellis** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~3.1–3.25 | Hardware GEMM on CUDA/Metal (`M >= 16`); higher distortion headroom below `4bit` | Bridge between `4bit` and `2.5bit` for moderately sensitive linear/embedding layers |
+| `2.5bit` | **Col-Trellis** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.6–2.75 | Hardware GEMM on CUDA/Metal (`M >= 16`); strong rate-distortion balance | Workhorse mode for bulk intermediate MLP/FFN layers |
+| `2bit` | **Col-Trellis** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~2.1–2.25 | Very compact; benefits strongly from OBQ + Fisher allocation + polish | Error-tolerant bulk layers and large vocabulary embedding tables |
+| `1.5bit` | **Col-Trellis** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.6–1.75 | Fast CUDA split-K MMA (`M >= 16`) & Metal `simdgroup_float8x8`; strong at sub-2-bit | Secondary/bulk layers, mixed-rate anchor budget, aggressive compression |
+| `1bit` | **Col-Trellis** (`nn.Linear`, Python SDK) / E8 (`nn.Embedding`, `cross_residual`, CLI) | ~1.1–1.25 | Ultra-compact; Col-Trellis best paired with Fisher mixed-rate allocation or asymmetric OBQ | Ultra-compact bulk layers, heavily redundant weights, or `.cross_residual(...)` delta branches |
 | `e8-1bit`..`e8-3bit` | Explicit **E8 lattice vector quant** (`nn.Linear`, Python SDK) | ~1.1–3.25 | Fast `M=1` GEMV (L1-resident 256-entry lookup at `e8-1bit`, zero bit-unpacking) | Use when explicitly opting out of Col-Trellis for `M=1` GEMV latency or legacy E8 compatibility |
 | `zipf_4_1`, `zipf_4_1.5`, `zipf_2.5_1`, `zipf_2.5_1.5` | Frequency-split **ZipfMixedEmbedding** (`nn.Embedding`, Python SDK) | Varies by `zipf_hot_k` | Keeps top-`zipf_hot_k` frequent tokens at higher precision, cold tokens at `1bit`/`1.5bit` | Large vocabulary embeddings when `token_counts` are collected during calibration |
 
@@ -30,7 +30,7 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 ### Integer Group Quantization (`4bit`, `8bit`) vs. Col-Trellis (`1bit`–`3bit`) vs. Explicit E8 (`e8-1bit`–`e8-3bit`)
 
 - **`4bit` / `8bit`** store independent scalar quantized integers per weight. They preserve sharp per-weight outliers well and decode very cheaply, making them ideal for error-amplifying layers.
-- **`1bit`–`3bit` (Col-Trellis v1 default for `nn.Linear`)** encode weights with an output-axis bitshift-trellis (`L=12`, `ih4` codebook, column activation-order permutation, optional `FWHT` rotation), achieving much lower quantization distortion than scalar rounding or E8 at sub-2-bit budgets. On CUDA (`M >= 16`, warp-level split-K Tensor Core MMA) and Apple Metal (`M >= 16`, `simdgroup_float8x8`), Col-Trellis runs faster than or close to E8 with far lower numerical error.
+- **`1bit`–`3bit` (Col-Trellis default for `nn.Linear`)** encode weights with an output-axis bitshift-trellis (`L=12`, `ih4` codebook, column activation-order permutation, optional `FWHT` rotation), achieving much lower quantization distortion than scalar rounding or E8 at sub-2-bit budgets. On CUDA (`M >= 16`, warp-level split-K Tensor Core MMA) and Apple Metal (`M >= 16`, `simdgroup_float8x8`), Col-Trellis runs faster than or close to E8 with far lower numerical error.
 - **`e8-1bit`–`e8-3bit` (explicit E8 lattice)** use 8D E8 lattice vector quantization (also the default for `nn.Embedding`, `cross_residual`, and the C++23 CLI). Prefer explicit E8 on `nn.Linear` only when `M=1` GEMV latency dominates or when targeting E8-only backends.
 
 ---
@@ -39,21 +39,21 @@ KIRI supports intuitive precision names across both the CLI and `kiri.Recipe` / 
 
 | Flag | Values / Format | What It Does & Tradeoffs |
 |---|---|---|
-| `--precision MODE` | `auto\|fp16\|8bit\|4bit\|3bit\|2.5bit\|2bit\|1.5bit\|1bit` | Default weight precision for linear layers. |
-| `--embed-precision MODE` | Same as `--precision` | Quantizes embeddings and tied output heads as a **single shared buffer** (avoids doubling storage). |
+| `--precision MODE` | `auto\|fp16\|8bit\|4bit\|3bit\|2.5bit\|2bit\|1.5bit\|1bit\|trellis-1bit..trellis-3bit` | Default weight precision for linear layers (`1bit`–`3bit` emit `e8_linear` in C++23 `graph-quantize`; `trellis-1bit`..`trellis-3bit` emit native C++23 Col-Trellis `trellis_linear`). |
+| `--embedding-precision MODE` | Same as `--precision` | Quantizes embeddings and tied output heads as a **single shared buffer** (avoids doubling storage). |
 | `--layer-rules PATTERN` | `'pat1:mode[:rank=R]\|pat2:mode'` | Per-layer glob overrides (e.g. `'attn.*:4bit\|mlp.*:2.5bit\|blocks.0.*:3bit:rank=16'`). Later matching rules override earlier ones, so list general patterns first and specific exceptions last. |
-| `--embed-rules PATTERN` | `'pat1:mode\|pat2:mode'` | Per-embedding glob overrides. |
+| `--embedding-rules PATTERN` | `'pat1:mode\|pat2:mode'` | Per-embedding glob overrides. |
 | `--protect PATTERNS` | Comma-separated globs | Exempts matching layers from quantization and structural pruning. |
 | `--group-size N` | Integer (CLI default: `128`, SDK default: `64`) | Weights sharing one scale factor. Smaller groups (`64`) improve accuracy on spiky/outlier layers; larger groups (`128`+) reduce scale bytes and slightly speed up decode. |
-| `--scale-quant FORMAT` | `f16\|uint8_row` | Storage format for E8 (`1bit`–`3bit`) group scales. `uint8_row` quantizes group scales to `uint8` plus one FP16 scale per output row, cutting scale storage by **~50%** across CPU, CUDA, Metal, and WebGPU with negligible distortion. |
-| `--residual-rank R` | Integer | Adds a rank-`R` FP16 low-rank residual branch to `1bit`–`3bit` layers to absorb dominant weight outliers. Raises effective bits/weight slightly; effective when raising a layer to `4bit` costs too much. |
-| `--entropy-weight LAMBDA` | Float (default: `0.0`) | Entropy regularization (`ecvq_lambda`) for `1bit`–`3bit` lattice codes. Higher values produce more compressible code distributions (smaller LZMA/zstd archives) at a modest MSE tradeoff. |
-| `--quant-effort LEVEL` | `fast\|balanced\|max` | Controls search depth when encoding quantized weights. Use `fast` for rapid iteration and `balanced`/`max` for final builds. |
-| `--min-quant-params N` | Integer (default: `256`) | Minimum parameter count required to quantize a layer. Skips tiny projections where scale/metadata overhead exceeds savings. |
-| `--no-obq` | Flag | Disables Hessian-guided Optimal Brain Quantization error compensation (falls back to faster but less accurate RTN). |
-| `--no-fwht` | Flag | Disables Fast Walsh-Hadamard rotation before `1bit`–`3bit` lattice encoding. Only disable for diagnostics or layers with strongly axis-aligned structure. |
-| `--no-shared-fwht` | Flag | Disables C++23 `SharedFwhtPass` hoisting of a shared FWHT input rotation across sibling `e8_linear` / `trellis_linear` ops that share the same input tensor (CSR sparse-outlier ops are automatically skipped). |
-| `--fp16` | Flag | Runs absmax-guarded mixed-precision lowering (`graph-mixed-precision`) to FP16 while keeping norms, softmax, and graph I/O in FP32. |
+| `--scale-format FORMAT` | `fp16\|compact` | Storage format for `1bit`–`3bit` group scales. `compact` quantizes group scales to `uint8` plus one FP16 scale per output row (`uint8_row`), cutting scale storage by **~50%** across CPU, CUDA, Metal, and WebGPU with negligible distortion. |
+| `--low-rank-residual R` | Integer | Adds a rank-`R` FP16 low-rank residual branch to `1bit`–`3bit` layers to absorb dominant weight outliers. Raises effective bits/weight slightly; effective when raising a layer to `4bit` costs too much. |
+| `--entropy-weight LAMBDA` | Float (default: `0.0`) | Entropy penalty (`ecvq_lambda`) for `1bit`–`3bit` lattice codes. Higher values produce more compressible code distributions (smaller LZMA/zstd archives) at a modest MSE tradeoff. |
+| `--effort LEVEL` | `fast\|balanced\|max` | Controls search depth when encoding quantized weights. Use `fast` for rapid iteration and `balanced`/`max` for final builds. |
+| `--min-layer-size N` | Integer (default: `256`) | Minimum parameter count required to quantize a layer. Skips tiny projections where scale/metadata overhead exceeds savings. |
+| `--no-error-compensation` | Flag | Disables Hessian-guided quantization error compensation (falls back to faster but less accurate round-to-nearest). |
+| `--no-rotation` | Flag | Disables Fast Walsh-Hadamard rotation before `1bit`–`3bit` lattice encoding. Only disable for diagnostics or layers with strongly axis-aligned structure. |
+| `--no-shared-rotation` | Flag | Disables sharing input Hadamard rotation across parallel `e8_linear` / `trellis_linear` ops that share the same input tensor. |
+| `--auto-fp16` | Flag | Runs absmax-guarded mixed-precision lowering (`graph-mixed-precision`) to FP16 while keeping norms, softmax, and graph I/O in FP32. |
 
 ---
 
@@ -78,15 +78,19 @@ Run `kiri list passes` to inspect every registered pass in your installation.
 
 | Flag | Underlying Pass | What It Does & When to Use |
 |---|---|---|
-| `--calib PATH` | PGO loader | Supplies calibration stats `.safetensors` for OBQ, constant folding, width/conv pruning, block bypass, and FP16 absmax guards. |
-| `--collect-calib` | `kiri build` hook | Collects calibration stats automatically using the adapter's `calib_batches()` / `calib_forward()`. |
-| `--fuse-siblings` | `horizontal-linear-fuse` | Horizontally fuses sibling dense linears that share the same input (e.g., Q/K/V or Gate/Up projections) before quantization, reducing kernel launches and enabling shared input rotation. |
-| `--prune-width RATIO` | `graph-width-carve` | Rate-distortion-guided FFN/MLP intermediate width pruning; `RATIO` is the fraction of channels to keep (e.g. `0.75`). Requires representative `--calib` stats for accuracy safety. |
-| `--optimize-conv` | `graph-conv1d-opt` | Lowers pointwise `1×1` `Conv1d` ops into dense `Linear` ops so they can benefit from linear fusion and quantization. |
-| `--prune-conv RATIO` | `graph-conv1d-opt` | RD-guided `Conv1d` hidden channel keep ratio (e.g. `0.75`). |
-| `--skip-blocks RATIO` | `graph-block-bypass` | Bypasses residual blocks whose relative output change is at or below `RATIO`. Conservative safety threshold for dropping near-identity blocks. |
-| `--keep-blocks RATIO` | `graph-block-bypass` | Rate-distortion fraction of residual blocks to retain (e.g. `0.8`). Use when targeting a fixed depth reduction. |
-| `--no-const-fold` | Disables `graph-const-fold` | By default, supplying `--calib` enables folding dead/near-constant channels into downstream biases. Pass `--no-const-fold` if debugging or if calibration coverage is narrow. |
+| `--calibration-data PATH` | PGO loader | Supplies calibration stats `.safetensors` for error compensation, constant folding, width/conv pruning, block bypass, and FP16 absmax guards. |
+| `--collect-calibration` | `kiri build` hook | Collects calibration stats automatically using the adapter's `calib_batches()` / `calib_forward()`. |
+| `--fold-loops` | `graph-loop-fold` | Offline C++23 Graph IR pass that detects isomorphic residual blocks, checks exact data-free MLP/GQA gauge alignment, and folds redundant blocks onto shared centroid base weights (paired with `weight-dedup`). |
+| `--loop-min-similarity COS` | `graph-loop-fold` | Minimum post-alignment weight cosine similarity required to fold a block into a loop (default: `0.75`). |
+| `--loop-cluster-size K` | `graph-loop-fold` | Maximum number of repeated blocks sharing one loop base (`2` = pairwise, `3`–`4` = K-layer clusters). |
+| `--loop-max-distance DIST` | `graph-loop-fold` | Maximum layer distance for non-adjacent loop matching (`1` = adjacent only, `4`–`6` = periodic global-to-global loops). |
+| `--merge-parallel-linears` | `horizontal-linear-fuse` | Horizontally merges parallel dense linears that share the same input (e.g., Q/K/V or Gate/Up projections) before quantization, reducing kernel launches and enabling shared input rotation. |
+| `--keep-mlp-width RATIO` | `graph-width-carve` | Rate-distortion-guided FFN/MLP intermediate width pruning; `RATIO` is the fraction of channels to keep (e.g. `0.75`). Requires representative `--calibration-data` stats for accuracy safety. |
+| `--conv1x1-to-linear` | `graph-conv1d-opt` | Lowers pointwise `1×1` `Conv1d` ops into dense `Linear` ops so they can benefit from linear fusion and quantization. |
+| `--keep-conv-channels RATIO` | `graph-conv1d-opt` | RD-guided `Conv1d` hidden channel keep ratio (e.g. `0.75`). |
+| `--drop-redundant-blocks THRESH` | `graph-block-bypass` | Drops residual blocks whose relative output change is at or below `THRESH`. Conservative safety threshold for bypassing near-identity blocks. |
+| `--keep-block-ratio RATIO` | `graph-block-bypass` | Rate-distortion fraction of residual blocks to retain (e.g. `0.8`). Use when targeting a fixed depth reduction. |
+| `--no-constant-folding` | Disables `graph-const-fold` | By default, supplying `--calibration-data` enables folding dead/near-constant channels into downstream biases. Pass `--no-constant-folding` if debugging or if calibration coverage is narrow. |
 | `--passes DSL` | Custom pipeline | Overrides `-O` with an explicit comma-separated pass pipeline (names from `kiri list passes`). |
 | `--verify-each` | Debug gate | Validates Graph IR invariants after every single pass (use when authoring custom `--passes` or diagnosing compiler errors). |
 | `--profile-passes` | Timing report | Prints per-pass wall-clock time and `ops_before -> ops_after` changes to `stderr`. |
@@ -115,7 +119,7 @@ recipe.quantize(
     scale_quant="uint8_row",
     ecvq_lambda=0.0,
     min_in_features=16,
-    # KIRI-Trellis v1 options (nn.Linear default for 1bit..3bit)
+    # KIRI-Trellis options (nn.Linear default for 1bit..3bit)
     trellis_L=12,
     trellis_codebook="ih4",
     trellis_tile_n=256,
@@ -190,6 +194,77 @@ $$y = \text{base}(x) \odot \alpha + \text{delta}(x)$$
 - **Per-row scaling (`alpha`)**: remains trainable during `polish_model`, allowing quick adaptation to slight magnitude drift.
 - **Note**: quantize `base` *before* calling `cross_residual` if you want `delta` to absorb `base`'s quantization error directly.
 
+### Inter-Layer Loop Folding (`Recipe.fold_loops(...)` / `kiri.loop_fold`)
+
+Automatically detects unrolled repeated blocks and sub-blocks in a pretrained model and folds them into shared-weight loops jointly optimized alongside Col-Trellis quantization under a single byte/bpw budget:
+
+```python
+recipe = (
+    kiri.Recipe(model, name="my-model")
+    # Quantize boundary layers & embeddings first (layers not inside block_indices)
+    .quantize(
+        default="keep",
+        rules={"encoder.layers.0.*": "4bit", "encoder.layers.1.*": "4bit", "*embed*": "zipf_4_1"},
+        calibrate=calib_fn,
+    )
+    # Automatically detect isomorphic full-block & sub-block (.mlp) loops,
+    # apply exact lossless gauge alignment, solve Fisher RD allocation, and
+    # run lockstep sequential asymmetric OBQ over bulk layers:
+    .fold_loops(
+        "encoder.layers",
+        calibrate=calib_fn,
+        budget_bpw=1.15,              # or budget_bytes=... / budget_like_mode="1bit"
+        block_indices=list(range(2, 26)),
+        fisher_fn=lambda m: (m(x) for x in calib_batches),
+        fisher_mode="kl_gn",
+        full_rank_only=True,          # True: iso-1bit full-rank accuracy; False: sub-1bit (<1.0 bpw) + speedup
+        allow_subblock_loops=True,    # also unlock `.mlp` sub-block looping across alternating-attention stacks
+        max_cluster_size=2,           # 2 = pairwise; 3..4 = K-layer clusters sharing one base
+        multi_base=True,              # causal 2-anchor linear combination (`alpha_0 * W_b1 + alpha_1 * W_b2 + delta`)
+        data_driven_align=True,       # Hessian-weighted activation-space lossless gauge alignment
+        quantized_base_rd=True,       # evaluate RD loop distortion against actual 1-bit quantized base
+        joint_centroid=True,          # Hessian-weighted Joint-Centroid base + Joint-OBQ across exact-reuse followers
+        vector_beta=True,             # Empirical-Bayes per-channel residual gate `beta`
+        allow_non_adjacent=False,     # True: similarity-ranked matching across non-adjacent isomorphic layers
+        max_anchor_distance=4,        # max layer distance when allow_non_adjacent=True
+        align_gauge=True,             # exact lossless GeGLU/SwiGLU & MHA/GQA Attention Procrustes alignment
+    )
+)
+```
+
+#### Available Hybrid Loop Modes
+
+| Mode | Scope | Effective Cost | Rank | Description |
+|---|---|---:|---|---|
+| `loop_exact` | Full block | ~0.0003 bpw | Full | `SharedLoopBlock` reuses previous isomorphic block with target's own LayerNorms + closed-form asymmetric residual gates `(beta_attn, beta_mlp)` |
+| `loop_ia3` | Full block | ~0.005–0.01 bpw | Full | `DiagonalAdaptedLoopLinear` double-sided input/output diagonal scaling `diag(s_out) @ W_base @ diag(s_in)` (+ optional 2-anchor multi-base), fitted via closed-form Hessian ALS |
+| `loop_lrq4_r16` / `r32` / `r64` | Full block | ~0.10–0.38 bpw | Full | Gauge-aligned shared base (or 2-anchor multi-base) + nibble-packed INT4 weighted-SVD low-rank delta (`QuantizedLowRankLinear(bits=4)`, 50% smaller than INT8) |
+| `loop_lrq_r16` / `r32` / `r64` | Full block | ~0.20–0.74 bpw | Full | Gauge-aligned shared base (or 2-anchor multi-base) + INT8 weighted-SVD low-rank delta (`QuantizedLowRankLinear(bits=8)`) |
+| `loop_1bit_cr` | Full block | ~1.22 bpw | Full | Gauge-aligned shared base + 1-bit Col-Trellis Cross-Residual delta (`CrossResidualLinear`) |
+| `sub_loop_exact` | Sub-block (e.g. `.mlp`) | ~0.40 bpw | Full | `SharedLoopSubBlock` reuses previous layer's `.mlp` with closed-form gate `beta`, while `.attn` stays full-rank `trellis_1bit` |
+| `sub_loop_ia3` | Sub-block | ~0.41 bpw | Full | `.mlp` uses `DiagonalAdaptedLoopLinear` anchored on previous `.mlp`; `.attn` at `trellis_1bit` |
+| `sub_loop_lrq4_r16` / `r32` | Sub-block | ~0.47–0.54 bpw | Full | Gauge-aligned `.mlp` anchored on previous `.mlp` + packed INT4 low-rank delta; `.attn` at `trellis_1bit` |
+| `sub_loop_lrq_r16` / `r32` | Sub-block | ~0.53–0.66 bpw | Full | Gauge-aligned `.mlp` anchored on previous `.mlp` + INT8 low-rank delta; `.attn` at `trellis_1bit` |
+| `sub_loop_1bit_cr` | Sub-block | ~1.21 bpw | Full | Gauge-aligned `.mlp` + 1-bit Col-Trellis Cross-Residual delta; `.attn` at `trellis_1bit` |
+| `pure_lrq4_r16` / `r32` / `r64` | Full block | ~0.10–0.37 bpw | Low | Independent packed INT4 weighted-SVD (`QuantizedLowRankLinear(bits=4)`, enabled when `full_rank_only=False`) |
+| `pure_lrq_r16` / `r32` / `r64` | Full block | ~0.19–0.73 bpw | Low | Independent INT8 weighted-SVD (`QuantizedLowRankLinear(bits=8)`, enabled when `full_rank_only=False`) |
+| `trellis_1bit`..`2.5bit` | Full block | ~1.21–2.71 bpw | Full | Independent full-rank `TrellisVQLinear` |
+
+#### Standalone `kiri.loop_fold` Primitives
+
+- `kiri.detect_isomorphic_blocks(model, max_period=8)` & `kiri.select_similarity_anchors(...)`: walks any `nn.ModuleList` / `nn.Sequential` to report period-1 consecutive runs, period-$P$ repeating macro-loops (e.g. `[local, local, global] × N`), and sub-block consecutive runs (e.g. `.mlp`), and optionally ranks non-adjacent isomorphic pairs by post-alignment cosine similarity.
+- `kiri.align_block_gauge(base_block, tgt_block)` (plus `align_gated_mlp_weights`, `align_attention_weights`): data-free exact lossless coordinate alignment (GeGLU/SwiGLU/plain-FFN neuron permutation + signed continuous scale; fused or separate **MHA & GQA** 2-level KV-group/Q-head permutation + per-KV-group `V/Wo` Orthogonal Procrustes with QK-Norm & V-bias support).
+- `kiri.compute_joint_centroid_target(w_base_star, g_base, follower_terms, damp_rel=0.01)`: closed-form Hessian-weighted cluster centroid weight and joint Cholesky OBQ factor across base + gauge-aligned followers.
+- `kiri.collect_block_output_fisher(model, blocks_attr, fisher_fn, *, block_indices=None, mode="kl_gn", num_probes=4)`: Hutchinson Rademacher block-output Gauss-Newton Fisher diagonal (zero labels required).
+- `kiri.allocate_hybrid_loop_rates(model, blocks_attr, run_calib_fn, ...)`: returns a `LoopFoldReport` with global Pareto/Lagrangian per-block mode assignments (`mode_by_layer`, `loop_anchors`, `subblock_anchors`, `alignment_gains`, `fisher_block_weights`).
+- `kiri.quantize_blocks_hybrid_asymmetric(model, blocks_attr, run_calib_fn, mode_by_layer, loop_anchors, *, subblock_anchors=None, joint_centroid=True, vector_beta=True, ...)`: lockstep `(X_teacher, X_student)` error-absorbing sequential OBQ over all heterogeneous modes with Joint-Centroid OBQ and per-channel `vector_beta` gate fitting.
+- `kiri.fold_blocks_hybrid(...)`: one-call allocation + execution returning `LoopFoldReport` (including `joint_centroid_bases`).
+- **Offline C++23 `graph-loop-fold`**: supports `min_cosine`, `max_cluster_size`, `max_distance`, `centroid=1`, `align_gauge=1` (Gated-MLP, Plain-FFN, and MHA/GQA Attention), and `keep_own_norms=1` directly on zero-PyTorch Graph IR bundles.
+- **Practical guidance**:
+  - **Prefer `full_rank_only=True` at `~1.05–1.25 bpw`**: reclaiming budget from low-Fisher late layers via `loop_exact` / `sub_loop_exact` / `loop_lrq_r16` and reallocating it to `1.5bit` on high-Fisher early layers yields large iso-byte accuracy and KL improvements over uniform `1bit` because every layer stays full-rank for asymmetric error absorption.
+  - **Use `max_cluster_size=3..4` + `joint_centroid=True` (and optionally `full_rank_only=False` or `allow_non_adjacent=True`) at `<1.0 bpw`**: lets 1 shared centroid base serve 2–3 followers with Joint-OBQ optimization and per-channel `vector_beta` gates.
+  - **All loop modules export natively to Graph IR and are Polish-compatible**: `SharedLoopBlock`, `SharedLoopSubBlock`, `DiagonalAdaptedLoopLinear`, and `QuantizedLowRankLinear` (INT4/INT8, single or 2-anchor multi-base) store shared bases as non-registered references (0 double-counting in `state_dict()`, `physical_size_breakdown`, and exported `model.safetensors`) and trace into standard `kiri-runtime` ops (`trellis_linear`, `w4_linear`, `w8_linear`, `mul`, `add`). Default `kiri.polish_model` trains shared-base scales, per-channel `beta`, diagonal `s_in`/`s_out`, `extra_alphas`, norms, and `u_scale`/`v_scale`/`alpha` while keeping discrete codes frozen; pass `lrq_learn_weights=True, lrq_lr_mult=0.25` to jointly QAT-STE polish `QuantizedLowRankLinear`'s `(U, V)` factors and repack them back into INT4/INT8 with zero extra bytes. Use `kiri.capture_block_hiddens(...)` + `kiri.composite_kd_loss(..., hidden_weight=0.5)` to combine intermediate block hidden-state MSE with output logit KL during Polish.
+
 ### `Recipe.polish(...)` / `kiri.polish_model(...)`
 
 Frozen-code, validation-guarded refinement:
@@ -223,7 +298,7 @@ recipe.polish(
 
 ### Export & Tracing Primitives
 
-- `kiri.GraphFn(name, module, inputs, outputs, dynamic={}, max_dims={}, state_pairs=None, preferred_backend="auto", activation_dtype=None)`: declares one function inside a Graph IR v2 bundle.
+- `kiri.GraphFn(name, module, inputs, outputs, dynamic={}, max_dims={}, state_pairs=None, preferred_backend="auto", activation_dtype=None)`: declares one function inside a Graph IR bundle.
 - `kiri.ModelAdapter`: base class for standalone adapters consumed by `kiri build <adapter.py>`.
 - `kiri.TraceableRMSNorm(orig_or_weight, eps=1e-5)`: converts 1D or 2D `(H, Dh)` RMSNorm weights into a Graph-IR-traceable module.
 - `kiri.ConstTensor(value)`: emits a constant tensor inside a traced graph.

@@ -1947,3 +1947,323 @@ int kiri_cuda_refit_scales_cd_f32(
 }
 
 } // extern "C"
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// 7. Fused Output-Axis Col-Trellis Viterbi + 1-Col Reverse-Cholesky OBQ Kernel
+//
+// 1 CUDA Block (256 threads) per independent output tile [r0, r1) (tile_n <= 256, L <= 12):
+//   - LUT (up to 4096 x 2 float = 32 KB) + prev/cur cost (8 KB) stay 100% in Shared Memory
+//   - Working tile matrix `w_work` is stored column-major [n_tiles, K, tile_n] so the FP64
+//     rank-1 OBQ update across 256 threads is 100% warp-coalesced with broadcast `K_mat[k, j]`!
+//   - Exact mathematical parity with `kiri_cpu_trellis_col_obq_f64`.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ int dev_trellis_tile_bytes(int tile_rows, int L, int k_bits) {
+    const int steps = (tile_rows + 1) >> 1;
+    return ((L - k_bits) + steps * k_bits + 7) >> 3;
+}
+
+__device__ __forceinline__ void dev_pack_bits_lsb(uint8_t* dst, int bit_pos, uint32_t val, int n_bits) {
+    for (int i = 0; i < n_bits; ++i) {
+        const int p = bit_pos + i;
+        dst[p >> 3] |= static_cast<uint8_t>(((val >> i) & 1u) << (p & 7));
+    }
+}
+
+__global__ void trellis_col_obq_f64_kernel(
+    const double* __restrict__ w_in,
+    const double* __restrict__ L_diag,
+    const double* __restrict__ K_mat,
+    const double* __restrict__ g_diag,
+    const int* __restrict__ col_perm,
+    const float* __restrict__ lut,
+    double* __restrict__ w_work,       // [n_tiles, K, tile_n] column-major per tile
+    uint8_t* __restrict__ backptr_all, // [n_tiles, max_tile_steps, num_states]
+    int n_out,
+    int K,
+    int L,
+    int k_bits,
+    int tile_n,
+    int group_size,
+    double rd_scale,
+    double* __restrict__ out_scales,
+    uint8_t* __restrict__ out_codes_packed,
+    double* __restrict__ out_u
+) {
+    const int p = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int r0 = p * tile_n;
+    if (r0 >= n_out) return;
+    const int tile_rows = (r0 + tile_n <= n_out) ? tile_n : (n_out - r0);
+    const int tile_steps = (tile_rows + 1) >> 1;
+    const int n_full = n_out / tile_n;
+    const int rem = n_out % tile_n;
+    const int tb_full = dev_trellis_tile_bytes(tile_n, L, k_bits);
+    const int tb_last = (rem > 0) ? dev_trellis_tile_bytes(rem, L, k_bits) : 0;
+    const int tb = (p < n_full) ? tb_full : tb_last;
+    const size_t full_region_bytes = static_cast<size_t>(n_full) * static_cast<size_t>(K) * static_cast<size_t>(tb_full);
+    const size_t tile_base = (p < n_full)
+        ? static_cast<size_t>(p) * static_cast<size_t>(K) * static_cast<size_t>(tb_full)
+        : full_region_bytes;
+    const int n_groups = (K + group_size - 1) / group_size;
+
+    const int state_bits = L - k_bits;
+    const int num_states = 1 << state_bits;
+    const int state_mask = num_states - 1;
+    const int branch = 1 << k_bits;
+    const int lut_size = 1 << L;
+    const bool use_obq = (L_diag != nullptr && K_mat != nullptr);
+
+    // 46 KB Shared Memory fits comfortably in standard 48 KB SMEM for L <= 12, tile_n <= 256
+    __shared__ float sh_lut0[4096];
+    __shared__ float sh_lut1[4096];
+    __shared__ float sh_prev[1024];
+    __shared__ float sh_cur[1024];
+    __shared__ float sh_srow[256];
+    __shared__ float sh_wcol[256];
+    __shared__ double sh_ucol[256];
+    __shared__ float sh_red_val[256];
+    __shared__ int sh_red_idx[256];
+
+    // 1. Load LUT into Shared Memory (SoA)
+    for (int w = tid; w < lut_size; w += 256) {
+        sh_lut0[w] = lut[2 * w + 0];
+        sh_lut1[w] = lut[2 * w + 1];
+    }
+
+    // 2. Copy tile weights into column-major working buffer w_tile[j * tile_rows + r]
+    double* w_tile = w_work + static_cast<size_t>(p) * static_cast<size_t>(K) * static_cast<size_t>(tile_n);
+    const int max_tile_steps = (tile_n + 1) >> 1;
+    uint8_t* bp_tile = backptr_all + static_cast<size_t>(p) * static_cast<size_t>(max_tile_steps) * static_cast<size_t>(num_states);
+
+    if (tid < tile_rows) {
+        const double* src_row = w_in + static_cast<size_t>(r0 + tid) * static_cast<size_t>(K);
+        for (int j = 0; j < K; ++j) {
+            w_tile[static_cast<size_t>(j) * static_cast<size_t>(tile_rows) + tid] = src_row[j];
+        }
+    }
+    __syncthreads();
+
+    int last_gi = -1;
+    for (int k = K - 1; k >= 0; --k) {
+        const int orig_k = col_perm ? col_perm[k] : k;
+        const int gi = k / group_size;
+        const int orig_gi = orig_k / group_size;
+
+        // Refresh group scale when entering a new group from the right
+        if (gi != last_gi) {
+            const int c0 = gi * group_size;
+            const int c1 = (c0 + group_size < K) ? (c0 + group_size) : K;
+            if (tid < tile_rows) {
+                double a = 1e-8;
+                if (g_diag != nullptr) {
+                    double denom = 0.0;
+                    double acc = 0.0;
+                    for (int c = c0; c < c1; ++c) {
+                        double gd = g_diag[c];
+                        if (gd > 0.0) {
+                            denom += gd;
+                            double wv = w_tile[static_cast<size_t>(c) * static_cast<size_t>(tile_rows) + tid];
+                            acc += wv * wv * gd;
+                        }
+                    }
+                    denom = (denom > 1e-30) ? denom : 1e-30;
+                    a = rd_scale * sqrt(acc / denom);
+                } else {
+                    double acc = 0.0;
+                    for (int c = c0; c < c1; ++c) {
+                        double wv = w_tile[static_cast<size_t>(c) * static_cast<size_t>(tile_rows) + tid];
+                        acc += wv * wv;
+                    }
+                    a = rd_scale * sqrt(acc / static_cast<double>(c1 - c0));
+                }
+                if (!(a > 1e-8)) a = 1e-8;
+                sh_srow[tid] = static_cast<float>(a);
+                out_scales[static_cast<size_t>(r0 + tid) * static_cast<size_t>(n_groups) + static_cast<size_t>(orig_gi)] = a;
+            }
+            last_gi = gi;
+        }
+
+        if (tid < tile_rows) {
+            sh_wcol[tid] = static_cast<float>(w_tile[static_cast<size_t>(k) * static_cast<size_t>(tile_rows) + tid]);
+        }
+        for (int s = tid; s < num_states; s += 256) {
+            sh_prev[s] = 0.0f;
+        }
+        __syncthreads();
+
+        // 3. Unconstrained parallel Viterbi DP along output axis r = 0..tile_rows-1
+        for (int t = 0; t < tile_steps; ++t) {
+            const int i0 = 2 * t;
+            const int i1 = i0 + 1;
+            const float a0 = sh_srow[i0];
+            const float nw0 = -sh_wcol[i0];
+            const bool has1 = (i1 < tile_rows);
+            const float a1 = has1 ? sh_srow[i1] : 0.0f;
+            const float nw1 = has1 ? -sh_wcol[i1] : 0.0f;
+            uint8_t* bp = bp_tile + static_cast<size_t>(t) * static_cast<size_t>(num_states);
+
+            for (int s_next = tid; s_next < num_states; s_next += 256) {
+                const int w_base = s_next << k_bits;
+                float best_c = 1e38f;
+                int best_low = 0;
+                if (has1) {
+                    #pragma unroll 4
+                    for (int low = 0; low < branch; ++low) {
+                        const int w = w_base | low;
+                        const float e0 = fmaf(a0, sh_lut0[w], nw0);
+                        const float e1 = fmaf(a1, sh_lut1[w], nw1);
+                        const float c = fmaf(e1, e1, fmaf(e0, e0, sh_prev[w & state_mask]));
+                        if (c < best_c) {
+                            best_c = c;
+                            best_low = low;
+                        }
+                    }
+                } else {
+                    #pragma unroll 4
+                    for (int low = 0; low < branch; ++low) {
+                        const int w = w_base | low;
+                        const float e0 = fmaf(a0, sh_lut0[w], nw0);
+                        const float c = fmaf(e0, e0, sh_prev[w & state_mask]);
+                        if (c < best_c) {
+                            best_c = c;
+                            best_low = low;
+                        }
+                    }
+                }
+                sh_cur[s_next] = best_c;
+                bp[s_next] = static_cast<uint8_t>(best_low);
+            }
+            __syncthreads();
+
+            // Periodically shift by min cost every 16 steps to prevent float drift
+            float shift = 0.0f;
+            if ((t & 15) == 15) {
+                float local_min = 1e38f;
+                for (int s = tid; s < num_states; s += 256) {
+                    float v = sh_cur[s];
+                    if (v < local_min) local_min = v;
+                }
+                sh_red_val[tid] = local_min;
+                __syncthreads();
+                for (int stride = 128; stride > 0; stride >>= 1) {
+                    if (tid < stride && sh_red_val[tid + stride] < sh_red_val[tid]) {
+                        sh_red_val[tid] = sh_red_val[tid + stride];
+                    }
+                    __syncthreads();
+                }
+                shift = (sh_red_val[0] > 0.0f && sh_red_val[0] < 1e30f) ? sh_red_val[0] : 0.0f;
+            }
+            for (int s = tid; s < num_states; s += 256) {
+                sh_prev[s] = sh_cur[s] - shift;
+            }
+            __syncthreads();
+        }
+
+        // 4. Parallel argmin terminal state
+        float best_end = 1e38f;
+        int best_s = 0;
+        for (int s = tid; s < num_states; s += 256) {
+            float v = sh_prev[s];
+            if (v < best_end || (v == best_end && s < best_s)) {
+                best_end = v;
+                best_s = s;
+            }
+        }
+        sh_red_val[tid] = best_end;
+        sh_red_idx[tid] = best_s;
+        __syncthreads();
+        for (int stride = 128; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float v2 = sh_red_val[tid + stride];
+                int s2 = sh_red_idx[tid + stride];
+                if (v2 < sh_red_val[tid] || (v2 == sh_red_val[tid] && s2 < sh_red_idx[tid])) {
+                    sh_red_val[tid] = v2;
+                    sh_red_idx[tid] = s2;
+                }
+            }
+            __syncthreads();
+        }
+
+        // 5. Backtrack & LSB bit-pack directly into canonical (tile, orig_k) slot
+        if (tid == 0) {
+            int s = sh_red_idx[0];
+            uint8_t b_steps[128];
+            for (int t = tile_steps - 1; t >= 0; --t) {
+                const int low = static_cast<int>(bp_tile[static_cast<size_t>(t) * static_cast<size_t>(num_states) + s]);
+                const int w = (s << k_bits) | low;
+                b_steps[t] = static_cast<uint8_t>(w >> state_bits);
+                const int i0 = 2 * t;
+                sh_ucol[i0] = static_cast<double>(sh_lut0[w]);
+                if (i0 + 1 < tile_rows) sh_ucol[i0 + 1] = static_cast<double>(sh_lut1[w]);
+                s = w & state_mask;
+            }
+            uint8_t* dst = out_codes_packed + tile_base + static_cast<size_t>(orig_k) * static_cast<size_t>(tb);
+            for (int i = 0; i < tb; ++i) dst[i] = 0;
+            dev_pack_bits_lsb(dst, 0, static_cast<uint32_t>(s), state_bits);
+            for (int t = 0; t < tile_steps; ++t) {
+                dev_pack_bits_lsb(dst, state_bits + t * k_bits, static_cast<uint32_t>(b_steps[t]), k_bits);
+            }
+        }
+        __syncthreads();
+
+        // 6. Store canonical out_u + Coalesced FP64 1-col Reverse-Cholesky OBQ update
+        if (tid < tile_rows) {
+            const double u_val = sh_ucol[tid];
+            out_u[static_cast<size_t>(r0 + tid) * static_cast<size_t>(K) + static_cast<size_t>(orig_k)] = u_val;
+            if (use_obq && k > 0) {
+                const double w_cur = w_tile[static_cast<size_t>(k) * static_cast<size_t>(tile_rows) + tid];
+                const double er = (u_val * static_cast<double>(sh_srow[tid]) - w_cur) * L_diag[k];
+                const double* k_row = K_mat + static_cast<size_t>(k) * static_cast<size_t>(K);
+                for (int j = 0; j < k; ++j) {
+                    const size_t idx = static_cast<size_t>(j) * static_cast<size_t>(tile_rows) + tid;
+                    w_tile[idx] = fma(er, k_row[j], w_tile[idx]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+int kiri_cuda_trellis_col_obq_f64(
+    const double* w_in,
+    const double* L_diag,
+    const double* K_mat,
+    const double* g_diag,
+    const int* col_perm,
+    const float* lut,
+    double* w_work,
+    uint8_t* backptr_all,
+    int n_out,
+    int K,
+    int L,
+    int k_bits,
+    int tile_n,
+    int group_size,
+    double rd_scale,
+    double* out_scales,
+    uint8_t* out_codes_packed,
+    double* out_u,
+    cudaStream_t stream
+) {
+    if (!w_in || !lut || !w_work || !backptr_all || !out_scales || !out_codes_packed || !out_u) return -1;
+    if (L < 10 || L > 12 || k_bits < 2 || k_bits > 6 || k_bits >= L) return -2;
+    if (n_out <= 0 || K <= 0 || tile_n <= 0 || tile_n > 256 || group_size <= 0) return -3;
+    const int state_bits = L - k_bits;
+    if (state_bits > 10) return -4; // num_states <= 1024 in shared memory
+    const int n_tiles = (n_out + tile_n - 1) / tile_n;
+    trellis_col_obq_f64_kernel<<<n_tiles, 256, 0, stream>>>(
+        w_in, L_diag, K_mat, g_diag, col_perm, lut, w_work, backptr_all,
+        n_out, K, L, k_bits, tile_n, group_size, rd_scale,
+        out_scales, out_codes_packed, out_u
+    );
+    return static_cast<int>(cudaGetLastError());
+}
+
+} // extern "C"

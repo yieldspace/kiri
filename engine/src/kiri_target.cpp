@@ -62,6 +62,10 @@ int op_effective_bits(const OpNode& op, const WeightStore* weights) {
         int k = static_cast<int>(op.attrs.get_int("k_level", op.attrs.get_int("k", 4)));
         return std::clamp(k, 1, 4);
     }
+    if (op.op == "trellis_linear") {
+        int kb = static_cast<int>(op.attrs.get_int("k_bits", 3));
+        return std::clamp((kb + 1) / 2, 1, 3);
+    }
     if (op.op == "w4_linear") return 4;
     if (op.op == "w8_linear") return 8;
     if (weights != nullptr) {

@@ -1,5 +1,6 @@
 #include "kiri_optimizer.h"
 
+#include "kiri_loop_align.hpp"
 #include "kiri_orchestrator.hpp"
 #include "kiri_pgo.hpp"
 #include "kiri_solver.hpp"
@@ -532,6 +533,54 @@ int kiri_opt_solve_rd_json(
     auto res = kiri::opt::solve_global_rd_json(request_json, false);
     if (!res) { set_err(out_err, res.error()); return -2; }
     if (out_solution_json) *out_solution_json = dup_cstr(*res);
+    return 0;
+}
+
+int kiri_opt_hungarian_max_assign_f64(
+    const double* score_nxn,
+    int n,
+    int32_t* out_perm
+) {
+    if (!score_nxn || !out_perm || n <= 0) return -1;
+    auto perm = kiri::compiler::hungarian_max_assign_f64(score_nxn, n);
+    if (static_cast<int>(perm.size()) != n) return -2;
+    std::memcpy(out_perm, perm.data(), static_cast<size_t>(n) * sizeof(int32_t));
+    return 0;
+}
+
+int kiri_opt_align_gated_mlp_f32(
+    const float* w_act_base,
+    const float* w_gate_base,
+    const float* wo_base,
+    const float* w_act_tgt,
+    const float* w_gate_tgt,
+    const float* wo_tgt,
+    int d_ff,
+    int d_model,
+    int allow_signed_scale,
+    float scale_min,
+    float scale_max,
+    int32_t* out_perm,
+    float* out_g_gate,
+    float* out_g_out,
+    double* out_w_cos_before,
+    double* out_w_cos_after
+) {
+    if (!w_act_base || !w_gate_base || !wo_base || !w_act_tgt || !w_gate_tgt || !wo_tgt) return -1;
+    if (!out_perm || !out_g_gate || !out_g_out || d_ff <= 0 || d_model <= 0) return -1;
+    auto r = kiri::compiler::align_gated_mlp_f32(
+        w_act_base, w_gate_base, wo_base,
+        w_act_tgt, w_gate_tgt, wo_tgt,
+        d_ff, d_model,
+        allow_signed_scale != 0,
+        scale_min, scale_max
+    );
+    if (static_cast<int>(r.perm.size()) != d_ff) return -2;
+    std::memcpy(out_perm, r.perm.data(), static_cast<size_t>(d_ff) * sizeof(int32_t));
+    std::memcpy(out_g_gate, r.g_gate.data(), static_cast<size_t>(d_ff) * sizeof(float));
+    std::memcpy(out_g_out, r.g_out.data(), static_cast<size_t>(d_ff) * sizeof(float));
+    if (out_w_cos_before) *out_w_cos_before = r.w_cos_before;
+    if (out_w_cos_after) *out_w_cos_after = r.w_cos_after;
     return 0;
 }
 

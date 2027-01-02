@@ -3,6 +3,7 @@
 
 #include "kiri_analysis.hpp"
 #include "kiri_ir.hpp"
+#include "kiri_loop_align.hpp"
 #include "kiri_op_registry.hpp"
 #include "kiri_orchestrator.hpp"
 #include "kiri_pass_manager.hpp"
@@ -201,7 +202,7 @@ void test_e2e_o3_optimization_and_runtime_parity() {
     constexpr int B = 1, T = 4, D = 16, H = 32;
     WeightStore ws;
     IRModule mod;
-    mod.version = 1;
+    mod.version = 2;
     mod.name = "conformer_block";
     mod.default_function = "main";
 
@@ -390,7 +391,7 @@ void test_specialized_passes() {
         std::vector<double> signs(16, 1.0);
         std::string s1 = add_f32_weight(ws, "s1", signs, {16});
         std::string s2 = add_f32_weight(ws, "s2", signs, {16}); // duplicate content!
-        IRModule mod; mod.version = 1;
+        IRModule mod; mod.version = 2;
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 16});
         TensorId y1 = add_f32_tensor(fn, "y1", {1, 8});
@@ -447,7 +448,7 @@ void test_specialized_passes() {
         WeightStore ws;
         std::string w1 = add_f32_weight(ws, "lf_w1", rand_vec(16 * 8, 50), {16, 8});
         std::string w2 = add_f32_weight(ws, "lf_w2", rand_vec(8 * 16, 51), {8, 16});
-        IRModule mod; mod.version = 1;
+        IRModule mod; mod.version = 2;
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 8});
         TensorId m = add_f32_tensor(fn, "m", {1, 16});
@@ -531,7 +532,7 @@ void test_extensibility_and_bisect_and_solver() {
     inner.fn_pass = bad_bloat_pass;
     guarded_pipe.add_cost_guarded(inner);
 
-    IRModule mod; mod.version = 1; mod.functions = {fn};
+    IRModule mod; mod.version = 2; mod.functions = {fn};
     auto grep = guarded_pipe.run(mod, tti, wl, true, op_reg);
     CHECK(grep.has_value());
     CHECK(mod.functions[0].live_op_count() == 1); // rolled back!
@@ -545,7 +546,7 @@ void test_extensibility_and_bisect_and_solver() {
         return PreservedAnalyses::none();
     }));
     bpipe.add_function_pass(make_function_pass("good2", [](IRFunction&, PassContext&) { return PreservedAnalyses::all(); }));
-    IRModule bmod; bmod.version = 1; bmod.functions = {fn};
+    IRModule bmod; bmod.version = 2; bmod.functions = {fn};
     auto br = bisect_pipeline(bmod, bpipe, tti, wl, [](const IRModule& m) {
         return m.functions[0].get_op(m.functions[0].op_order[0])->op == "my_custom_op";
     }, op_reg);
@@ -740,7 +741,7 @@ void test_vertical_guarded_rollback_and_bridge() {
     auto tmp = std::filesystem::temp_directory_path() / "kiri_opt_bridge_test";
     std::filesystem::create_directories(tmp);
     IRModule seed;
-    seed.version = 1;
+    seed.version = 2;
     IRFunction fn;
     fn.name = "main";
     TensorId x = add_f32_tensor(fn, "x", {1, 4});
@@ -811,7 +812,7 @@ void test_pgo_roundtrip_and_native_quant_passes() {
     std::string bk2 = add_f32_weight(ws, "down.bias", b2_vals, {32});
 
     IRModule mod;
-    mod.version = 1;
+    mod.version = 2;
     IRFunction fn;
     fn.name = "main";
     TensorId x = add_f32_tensor(fn, "x", {1, 4, 32});
@@ -953,7 +954,7 @@ void test_e8_lrq_rules_and_multifn_v2_sharing() {
 
     // Reference dense output on fn0
     IRModule m_ref = make_mod();
-    IRModule m_ref0 = m_ref; m_ref0.version = 1; m_ref0.functions = {m_ref.functions[0]};
+    IRModule m_ref0 = m_ref; m_ref0.version = 2; m_ref0.functions = {m_ref.functions[0]};
     auto ref = run_session(m_ref0, "x", xf, {1, 4, 32}, "y");
 
     // E8 2.0 WITHOUT LRQ
@@ -968,7 +969,7 @@ void test_e8_lrq_rules_and_multifn_v2_sharing() {
     // Verify glob rule kept head.weight dense linear
     CHECK(m_nolrq.functions[0].get_op(1)->op == "linear");
 
-    IRModule m_no0 = m_nolrq; m_no0.version = 1; m_no0.functions = {m_nolrq.functions[0]};
+    IRModule m_no0 = m_nolrq; m_no0.version = 2; m_no0.functions = {m_nolrq.functions[0]};
     uint64_t a0 = 999;
     auto out_no = run_session(m_no0, "x", xf, {1, 4, 32}, "y", &a0);
     CHECK(a0 == 0);
@@ -981,7 +982,7 @@ void test_e8_lrq_rules_and_multifn_v2_sharing() {
     CHECK(m_lrq.functions[0].get_op(0)->weights.contains("lrq_u"));
     CHECK(m_lrq.functions[0].get_op(0)->weights.at("lrq_u") == m_lrq.functions[1].get_op(0)->weights.at("lrq_u"));
 
-    IRModule m_lrq0 = m_lrq; m_lrq0.version = 1; m_lrq0.functions = {m_lrq.functions[0]};
+    IRModule m_lrq0 = m_lrq; m_lrq0.version = 2; m_lrq0.functions = {m_lrq.functions[0]};
     uint64_t a1 = 999;
     auto out_lrq = run_session(m_lrq0, "x", xf, {1, 4, 32}, "y", &a1);
     CHECK(a1 == 0);
@@ -1038,7 +1039,7 @@ void test_vertical_passes_embed_mixed_conv1d_bypass() {
         std::string tie_k = add_f32_weight(ws, "embed.weight", rand_vec(64 * 32, 301), {64, 32});
         std::string mid_k = add_f32_weight(ws, "mid.weight", rand_vec(32 * 32, 302), {32, 32});
 
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         IRFunction fn; fn.name = "main";
         TensorNode id_tn; id_tn.name = "ids"; id_tn.dtype = KIRI_DTYPE_I64; id_tn.shape = {1, 4}; id_tn.recompute_bytes();
         TensorId ids = fn.add_tensor(std::move(id_tn));
@@ -1078,7 +1079,7 @@ void test_vertical_passes_embed_mixed_conv1d_bypass() {
         OpPgoStats safe_st; safe_st.key = "safe.weight"; safe_st.in_absmax = 12.0; safe_st.out_absmax = 18.0;
         pgo.stats["safe.weight"] = safe_st;
 
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         mod.pgo = std::make_shared<PgoProfile>(std::move(pgo));
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 4, 16});
@@ -1126,7 +1127,7 @@ void test_vertical_passes_embed_mixed_conv1d_bypass() {
         std::string cu = add_f32_weight(ws, "c_up.weight", rand_vec(32 * 16 * 1, 320), {32, 16, 1});
         std::string cd = add_f32_weight(ws, "c_dn.weight", rand_vec(16 * 32 * 1, 321), {16, 32, 1});
 
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 16, 8});
         TensorId m = add_f32_tensor(fn, "m", {1, 32, 8});
@@ -1175,7 +1176,7 @@ void test_vertical_passes_embed_mixed_conv1d_bypass() {
         pgo.stats["blk0.weight"] = s0;
         pgo.stats["blk1.weight"] = s1;
 
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         mod.pgo = std::make_shared<PgoProfile>(std::move(pgo));
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 4, 16});
@@ -1277,7 +1278,7 @@ void test_fast_cholesky_obq_ecvq_shared_fwht_and_fuse_siblings() {
         std::string wq = add_f32_weight(ws, "attn.q.weight", rand_vec(D * D, 710), {D, D});
         std::string wk = add_f32_weight(ws, "attn.k.weight", rand_vec(D * D, 711), {D, D});
         std::string wv = add_f32_weight(ws, "attn.v.weight", rand_vec(D * D, 712), {D, D});
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 4, D});
         TensorId q = add_f32_tensor(fn, "q", {1, 4, D});
@@ -1361,7 +1362,7 @@ void test_fast_cholesky_obq_ecvq_shared_fwht_and_fuse_siblings() {
             json_set(op.attrs, "pre_rotated", make_json_bool(false));
             return op;
         };
-        IRModule mod; mod.version = 1; mod.weights = ws;
+        IRModule mod; mod.version = 2; mod.weights = ws;
         IRFunction fn; fn.name = "main";
         TensorId x = add_f32_tensor(fn, "x", {1, 4, D});
         TensorId o1 = add_f32_tensor(fn, "o1", {1, 4, D});
@@ -1470,7 +1471,7 @@ void test_scale_bias_preservation() {
     std::string wk = add_f32_weight(ws, "lin.weight", rand_vec(16 * 16, 801), {16, 16});
 
     IRModule mod;
-    mod.version = 1;
+    mod.version = 2;
     mod.weights = ws;
     IRFunction fn;
     fn.name = "main";
@@ -1599,6 +1600,397 @@ void test_fused_name_preservation_u8_scales_and_embed_rules() {
     CHECK(n_e8 == 1);
 }
 
+void test_loop_align_graph_loop_fold_and_solver_swap() {
+    // 1. Exact Hungarian O(N^3) on non-greedy 4x4 assignment matrix
+    const double score[16] = {
+        10.0, 9.0, 1.0, 1.0,
+        9.0,  1.0, 1.0, 1.0,
+        1.0,  1.0, 8.0, 7.0,
+        1.0,  1.0, 7.0, 1.0,
+    };
+    auto perm = hungarian_max_assign_f64(score, 4);
+    CHECK(perm.size() == 4);
+    CHECK(perm[0] == 1 && perm[1] == 0 && perm[2] == 3 && perm[3] == 2);
+
+    // C ABI wrapper check
+    int32_t c_perm[4] = {-1, -1, -1, -1};
+    CHECK(kiri_opt_hungarian_max_assign_f64(score, 4, c_perm) == 0);
+    for (int i = 0; i < 4; ++i) CHECK(c_perm[i] == perm[i]);
+
+    // 2. Data-free gated MLP exact gauge recovery (random permutation + signed scaling)
+    constexpr int D_FF = 24, D_MODEL = 12;
+    auto fa_d = rand_vec(D_FF * D_MODEL, 1001);
+    auto fg_d = rand_vec(D_FF * D_MODEL, 1002);
+    auto fo_d = rand_vec(D_MODEL * D_FF, 1003);
+    std::vector<float> wa_b(fa_d.begin(), fa_d.end());
+    std::vector<float> wg_b(fg_d.begin(), fg_d.end());
+    std::vector<float> wo_b(fo_d.begin(), fo_d.end());
+
+    // Create target = permuted + signed-scaled version of base
+    std::vector<int> p_inv(D_FF);
+    for (int i = 0; i < D_FF; ++i) p_inv[i] = (i * 7 + 5) % D_FF;
+    std::vector<float> wa_t(D_FF * D_MODEL), wg_t(D_FF * D_MODEL), wo_t(D_MODEL * D_FF);
+    for (int i = 0; i < D_FF; ++i) {
+        int j = p_inv[i];
+        float s = ((i % 2) == 0 ? 1.0f : -1.0f) * (0.4f + 0.1f * (i % 5));
+        for (int c = 0; c < D_MODEL; ++c) {
+            wa_t[static_cast<size_t>(j) * D_MODEL + c] = wa_b[static_cast<size_t>(i) * D_MODEL + c];
+            wg_t[static_cast<size_t>(j) * D_MODEL + c] = wg_b[static_cast<size_t>(i) * D_MODEL + c] * s;
+            wo_t[static_cast<size_t>(c) * D_FF + j] = wo_b[static_cast<size_t>(c) * D_FF + i] / s;
+        }
+    }
+    auto al = align_gated_mlp_f32(
+        wa_b.data(), wg_b.data(), wo_b.data(),
+        wa_t.data(), wg_t.data(), wo_t.data(),
+        D_FF, D_MODEL, true, 0.1f, 10.0f
+    );
+    CHECK(al.w_cos_before < 0.35);
+    CHECK(al.w_cos_after > 0.9999);
+    for (int i = 0; i < D_FF; ++i) CHECK(al.perm[i] == p_inv[i]);
+
+    // C ABI gated MLP alignment wrapper check
+    std::vector<int32_t> c_mperm(D_FF);
+    std::vector<float> c_gg(D_FF), c_go(D_FF);
+    double c_cb = 0.0, c_ca = 0.0;
+    CHECK(kiri_opt_align_gated_mlp_f32(
+        wa_b.data(), wg_b.data(), wo_b.data(),
+        wa_t.data(), wg_t.data(), wo_t.data(),
+        D_FF, D_MODEL, 1, 0.1f, 10.0f,
+        c_mperm.data(), c_gg.data(), c_go.data(), &c_cb, &c_ca
+    ) == 0);
+    CHECK(c_ca > 0.9999);
+
+    // 3. Offline GraphLoopFoldPass folds two isomorphic gated-MLP residual blocks
+    //    with exact gauge-equivalent weights and preserves runtime output parity!
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::global();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Size};
+
+    WeightStore ws;
+    std::vector<double> wa_bd(wa_b.begin(), wa_b.end()), wg_bd(wg_b.begin(), wg_b.end()), wo_bd(wo_b.begin(), wo_b.end());
+    std::vector<double> wa_td(wa_t.begin(), wa_t.end()), wg_td(wg_t.begin(), wg_t.end()), wo_td(wo_t.begin(), wo_t.end());
+    std::string k_a0 = add_f32_weight(ws, "blk0.w_act.weight", wa_bd, {D_FF, D_MODEL});
+    std::string k_g0 = add_f32_weight(ws, "blk0.w_gate.weight", wg_bd, {D_FF, D_MODEL});
+    std::string k_o0 = add_f32_weight(ws, "blk0.wo.weight", wo_bd, {D_MODEL, D_FF});
+    std::string k_a1 = add_f32_weight(ws, "blk1.w_act.weight", wa_td, {D_FF, D_MODEL});
+    std::string k_g1 = add_f32_weight(ws, "blk1.w_gate.weight", wg_td, {D_FF, D_MODEL});
+    std::string k_o1 = add_f32_weight(ws, "blk1.wo.weight", wo_td, {D_MODEL, D_FF});
+
+    IRModule mod;
+    mod.version = 2;
+    mod.name = "loop_fold_graph_test";
+    mod.default_function = "main";
+    mod.weights = ws;
+
+    IRFunction fn;
+    fn.name = "main";
+    TensorId x0 = add_f32_tensor(fn, "x0", {1, 4, D_MODEL});
+    fn.input_ids = {x0};
+
+    auto append_gated_res = [&](TensorId xin, const std::string& pfx, const std::string& ka, const std::string& kg, const std::string& ko) -> TensorId {
+        TensorId a = add_f32_tensor(fn, pfx + "_a", {1, 4, D_FF});
+        TensorId as = add_f32_tensor(fn, pfx + "_as", {1, 4, D_FF});
+        TensorId g = add_f32_tensor(fn, pfx + "_g", {1, 4, D_FF});
+        TensorId m = add_f32_tensor(fn, pfx + "_m", {1, 4, D_FF});
+        TensorId o = add_f32_tensor(fn, pfx + "_o", {1, 4, D_MODEL});
+        TensorId y = add_f32_tensor(fn, pfx + "_y", {1, 4, D_MODEL});
+        OpNode oa; oa.op = "linear"; oa.inputs = {xin}; oa.outputs = {a}; oa.weights["weight"] = ka;
+        OpNode osi; osi.op = "silu"; osi.inputs = {a}; osi.outputs = {as};
+        OpNode og; og.op = "linear"; og.inputs = {xin}; og.outputs = {g}; og.weights["weight"] = kg;
+        OpNode om; om.op = "mul"; om.inputs = {as, g}; om.outputs = {m};
+        OpNode oo; oo.op = "linear"; oo.inputs = {m}; oo.outputs = {o}; oo.weights["weight"] = ko;
+        OpNode orr; orr.op = "add"; orr.inputs = {xin, o}; orr.outputs = {y};
+        fn.append_op(oa); fn.append_op(osi); fn.append_op(og); fn.append_op(om); fn.append_op(oo); fn.append_op(orr);
+        return y;
+    };
+    TensorId x1 = append_gated_res(x0, "b0", k_a0, k_g0, k_o0);
+    TensorId x2 = append_gated_res(x1, "b1", k_a1, k_g1, k_o1);
+    fn.output_ids = {x2};
+    mod.functions = {fn};
+
+    auto xd = rand_vec(4 * D_MODEL, 1009);
+    std::vector<float> xf(xd.begin(), xd.end());
+    auto ref = run_session(mod, "x0", xf, {1, 4, D_MODEL}, "b1_y");
+
+    auto pipe = pass_reg.parse_pipeline("graph-loop-fold<min_cosine=0.95>,weight-dedup");
+    CHECK(pipe.has_value());
+    auto rep = pipe->run(mod, tti, wl, true, op_reg);
+    CHECK(rep.has_value() && rep->verified);
+    CHECK(mod.weights->tensors.size() == 3); // 6 weights folded & deduplicated down to 3!
+
+    auto got = run_session(mod, "x0", xf, {1, 4, D_MODEL}, "b1_y");
+    CHECK(max_abs_diff(got, ref) < 1e-4f);
+
+    // 4. Unified C++23 RD solver: 1-for-1 swap repair & exact duality lower bound
+    SiteCandidates s0{"s0", 1.0, {
+        {"0", "rd", 10.0, 10.0, 10.0, "{}"},
+        {"1", "rd", 15.0, 15.0, 6.0, "{}"},
+        {"2", "rd", 25.0, 25.0, 5.0, "{}"},
+    }};
+    SiteCandidates s1{"s1", 1.0, {
+        {"0", "rd", 10.0, 10.0, 10.0, "{}"},
+        {"1", "rd", 20.0, 20.0, 2.0, "{}"},
+    }};
+    SolverConfig scfg;
+    scfg.objective = OptObjective::Size;
+    scfg.budget_cost = 30.0;
+    scfg.exact_int_cost = true;
+    scfg.strict_zero_budget = true;
+    auto sol = solve_global_rd({s0, s1}, scfg);
+    CHECK(sol.has_value() && sol->feasible);
+    CHECK(sol->total_cost <= 30.0);
+    CHECK(sol->selected_option_ids.at("s0") == "0");
+    CHECK(sol->selected_option_ids.at("s1") == "1");
+    CHECK(std::abs(sol->total_distortion - 12.0) < 1e-9);
+    CHECK(sol->lower_bound <= sol->total_distortion + 1e-9);
+}
+
+// =========================================================================
+// Test 17: Native C++23 Col-Trellis (`graph-quantize<mode=trellis_2p0>`)
+//          + Shared FWHT Hoisting + Runtime Parity (Zero Heap Allocs)
+// =========================================================================
+void test_graph_quantize_trellis_parity() {
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::global();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Size};
+
+    constexpr int D = 64;
+    WeightStore ws;
+    auto w1_f64 = rand_vec(D * D, 401);
+    auto w2_f64 = rand_vec(D * D, 402);
+    auto b1_f64 = rand_vec(D, 403);
+    auto b2_f64 = rand_vec(D, 404);
+    for (auto& v : w1_f64) v *= 0.25;
+    for (auto& v : w2_f64) v *= 0.25;
+    for (auto& v : b1_f64) v *= 0.05;
+    for (auto& v : b2_f64) v *= 0.05;
+    add_f32_weight(ws, "w1.weight", w1_f64, {D, D});
+    add_f32_weight(ws, "w1.bias",   b1_f64, {D});
+    add_f32_weight(ws, "w2.weight", w2_f64, {D, D});
+    add_f32_weight(ws, "w2.bias",   b2_f64, {D});
+
+    // Attach synthetic SPD Gram PGO so Col-Trellis OBQ + act_order + Hessian scale refit run.
+    auto x_f64 = rand_vec(16 * D, 405);
+    std::vector<double> gram(D * D, 0.0);
+    for (int m = 0; m < 16; ++m) {
+        for (int i = 0; i < D; ++i) {
+            for (int j = 0; j < D; ++j) {
+                gram[static_cast<size_t>(i) * D + j] += x_f64[static_cast<size_t>(m) * D + i] * x_f64[static_cast<size_t>(m) * D + j] / 16.0;
+            }
+        }
+    }
+    auto pgo = std::make_shared<PgoProfile>();
+    OpPgoStats st1;
+    st1.key = "w1.weight";
+    st1.dim = D;
+    st1.gram = gram;
+    OpPgoStats st2;
+    st2.key = "w2.weight";
+    st2.dim = D;
+    st2.gram = gram;
+    pgo->stats["w1.weight"] = std::move(st1);
+    pgo->stats["w2.weight"] = std::move(st2);
+
+    IRModule mod;
+    mod.version = 2;
+    mod.name = "trellis_native_test";
+    mod.default_function = "main";
+    mod.weights = std::move(ws);
+    mod.pgo = pgo;
+
+    IRFunction fn;
+    fn.name = "main";
+    TensorId x = add_f32_tensor(fn, "x", {4, D});
+    TensorId y1 = add_f32_tensor(fn, "y1", {4, D});
+    TensorId y2 = add_f32_tensor(fn, "y2", {4, D});
+    TensorId out = add_f32_tensor(fn, "out", {4, D});
+    fn.input_ids = {x};
+    fn.output_ids = {out};
+    OpNode l1; l1.op = "linear"; l1.inputs = {x}; l1.outputs = {y1};
+    l1.weights["weight"] = "w1.weight"; l1.weights["bias"] = "w1.bias";
+    OpNode l2; l2.op = "linear"; l2.inputs = {x}; l2.outputs = {y2};
+    l2.weights["weight"] = "w2.weight"; l2.weights["bias"] = "w2.bias";
+    OpNode add; add.op = "add"; add.inputs = {y1, y2}; add.outputs = {out};
+    fn.append_op(std::move(l1));
+    fn.append_op(std::move(l2));
+    fn.append_op(std::move(add));
+    mod.functions = {fn};
+
+    std::vector<float> xf(4 * D);
+    for (int i = 0; i < 4 * D; ++i) xf[i] = static_cast<float>(x_f64[i]);
+    auto ref = run_session(mod, "x", xf, {4, D}, "out");
+
+    auto pipe = pass_reg.parse_pipeline(
+        "graph-quantize<mode=trellis_2p0;group_size=32;use_obq=1;use_fwht=1;fwht_block_size=64;shared_fwht=1;scale_quant=uint8_row;min_elements=64>,O3"
+    );
+    CHECK(pipe.has_value());
+    auto rep = pipe->run(mod, tti, wl, true, op_reg);
+    CHECK(rep.has_value() && rep->verified);
+
+    int n_trellis = 0, n_pre_rot = 0, n_shared_fwht = 0;
+    for (OpId oid : mod.functions[0].op_order) {
+        const auto* op = mod.functions[0].get_op(oid);
+        if (!op || !op->alive) continue;
+        if (op->op == "shared_fwht") ++n_shared_fwht;
+        if (op->op == "trellis_linear") {
+            ++n_trellis;
+            if (op->attrs.get_bool("pre_rotated", false)) ++n_pre_rot;
+            CHECK(op->attrs.get_int("L", 0) == 12);
+            CHECK(op->attrs.get_int("k_bits", 0) == 4);
+            CHECK(op->attrs.get_string("codebook_mode", "") == "ih4");
+            CHECK(op->weights.count("codes") == 1);
+            CHECK(op->weights.count("scales") == 1);
+            CHECK(op->weights.count("scale_row") == 1);
+        }
+    }
+    CHECK(n_trellis == 2);
+    CHECK(n_shared_fwht == 1);
+    CHECK(n_pre_rot == 2);
+
+    auto got = run_session(mod, "x", xf, {4, D}, "out");
+    double dot = 0.0, nr = 0.0, ng = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        dot += double(ref[i]) * double(got[i]);
+        nr += double(ref[i]) * double(ref[i]);
+        ng += double(got[i]) * double(got[i]);
+    }
+    double cos_sim = dot / std::sqrt(std::max(nr * ng, 1e-30));
+    CHECK(cos_sim > 0.96);
+}
+
+// =========================================================================
+// Test 18: C++23 GQA Attention Gauge Alignment + Non-Adjacent K=3 Centroid
+//          GraphLoopFoldPass + WeightDedupPass
+// =========================================================================
+void test_graph_loop_fold_cluster_non_adjacent_and_centroid() {
+    // 1. C++23 2-level GQA Attention head alignment (8 Q heads, 2 KV heads, dh=8)
+    constexpr int NQ = 8, NKV = 2, DH = 8, D_IN = 32, D_OUT = 32;
+    auto wq_b = rand_vec(NQ * DH * D_IN, 501);
+    auto wk_b = rand_vec(NKV * DH * D_IN, 502);
+    auto wv_b = rand_vec(NKV * DH * D_IN, 503);
+    auto wo_b = rand_vec(D_OUT * NQ * DH, 504);
+    std::vector<float> qb(wq_b.begin(), wq_b.end()), kb(wk_b.begin(), wk_b.end()),
+                       vb(wv_b.begin(), wv_b.end()), ob(wo_b.begin(), wo_b.end());
+
+    const int kv_perm[2] = {1, 0};
+    const int q_perm[8] = {6, 4, 7, 5, 3, 1, 0, 2};
+    std::vector<float> qt(qb.size()), kt(kb.size()), vt(vb.size()), ot(ob.size());
+    for (int h = 0; h < NQ; ++h) {
+        std::copy_n(qb.data() + static_cast<size_t>(q_perm[h]) * DH * D_IN, DH * D_IN,
+                    qt.data() + static_cast<size_t>(h) * DH * D_IN);
+        for (int r = 0; r < D_OUT; ++r) {
+            std::copy_n(ob.data() + static_cast<size_t>(r) * NQ * DH + static_cast<size_t>(q_perm[h]) * DH, DH,
+                        ot.data() + static_cast<size_t>(r) * NQ * DH + static_cast<size_t>(h) * DH);
+        }
+    }
+    for (int h = 0; h < NKV; ++h) {
+        std::copy_n(kb.data() + static_cast<size_t>(kv_perm[h]) * DH * D_IN, DH * D_IN,
+                    kt.data() + static_cast<size_t>(h) * DH * D_IN);
+        std::copy_n(vb.data() + static_cast<size_t>(kv_perm[h]) * DH * D_IN, DH * D_IN,
+                    vt.data() + static_cast<size_t>(h) * DH * D_IN);
+    }
+    auto gqa_al = align_attention_qkv_o_f32(
+        qb.data(), kb.data(), vb.data(), ob.data(),
+        qt.data(), kt.data(), vt.data(), ot.data(),
+        NQ, NKV, DH, D_IN, D_OUT
+    );
+    CHECK(gqa_al.w_cos_before < 0.35);
+    CHECK(gqa_al.w_cos_after > 0.9999);
+
+    // 2. Non-adjacent K=3 cluster GraphLoopFoldPass with centroid merging across [A0, B, A1, B, A2]
+    auto op_reg = OpRegistry::make_default();
+    auto target_reg = TargetRegistry::global();
+    PatternRegistry pat_reg;
+    PassRegistry pass_reg;
+    register_builtin_passes(pass_reg, pat_reg);
+    TargetTransformInfo tti(*target_reg.find("apple_m4_cpu"), op_reg);
+    WorkloadSpec wl{4, OptObjective::Size};
+
+    constexpr int D_MODEL = 16, D_FF_A = 24, D_FF_B = 12;
+    auto wu0 = rand_vec(D_FF_A * D_MODEL, 601);
+    auto wd0 = rand_vec(D_MODEL * D_FF_A, 602);
+    auto wu1 = wu0, wd1 = wd0;
+    auto wu2 = wu0, wd2 = wd0;
+    auto n1 = rand_vec(D_FF_A * D_MODEL, 603);
+    auto n2 = rand_vec(D_MODEL * D_FF_A, 604);
+    for (size_t i = 0; i < wu0.size(); ++i) {
+        wu1[i] += 0.04 * n1[i];
+        wu2[i] -= 0.04 * n1[i];
+    }
+    for (size_t i = 0; i < wd0.size(); ++i) {
+        wd1[i] += 0.04 * n2[i];
+        wd2[i] -= 0.04 * n2[i];
+    }
+    auto wb_u = rand_vec(D_FF_B * D_MODEL, 605);
+    auto wb_d = rand_vec(D_MODEL * D_FF_B, 606);
+
+    WeightStore ws;
+    add_f32_weight(ws, "a0.up", wu0, {D_FF_A, D_MODEL});
+    add_f32_weight(ws, "a0.dn", wd0, {D_MODEL, D_FF_A});
+    add_f32_weight(ws, "b0.up", wb_u, {D_FF_B, D_MODEL});
+    add_f32_weight(ws, "b0.dn", wb_d, {D_MODEL, D_FF_B});
+    add_f32_weight(ws, "a1.up", wu1, {D_FF_A, D_MODEL});
+    add_f32_weight(ws, "a1.dn", wd1, {D_MODEL, D_FF_A});
+    add_f32_weight(ws, "b1.up", wb_u, {D_FF_B, D_MODEL});
+    add_f32_weight(ws, "b1.dn", wb_d, {D_MODEL, D_FF_B});
+    add_f32_weight(ws, "a2.up", wu2, {D_FF_A, D_MODEL});
+    add_f32_weight(ws, "a2.dn", wd2, {D_MODEL, D_FF_A});
+
+    IRModule mod;
+    mod.version = 2;
+    mod.name = "non_adj_cluster_centroid";
+    mod.default_function = "main";
+    mod.weights = ws;
+
+    IRFunction fn;
+    fn.name = "main";
+    TensorId cur = add_f32_tensor(fn, "x0", {2, D_MODEL});
+    fn.input_ids = {cur};
+    auto add_ffn_res = [&](TensorId xin, const std::string& pfx, int dff, const std::string& ku, const std::string& kd) -> TensorId {
+        TensorId h1 = add_f32_tensor(fn, pfx + "_h1", {2, dff});
+        TensorId h2 = add_f32_tensor(fn, pfx + "_h2", {2, dff});
+        TensorId h3 = add_f32_tensor(fn, pfx + "_h3", {2, D_MODEL});
+        TensorId y = add_f32_tensor(fn, pfx + "_y", {2, D_MODEL});
+        OpNode o1; o1.op = "linear"; o1.inputs = {xin}; o1.outputs = {h1}; o1.weights["weight"] = ku;
+        OpNode o2; o2.op = "silu";   o2.inputs = {h1};  o2.outputs = {h2};
+        OpNode o3; o3.op = "linear"; o3.inputs = {h2};  o3.outputs = {h3}; o3.weights["weight"] = kd;
+        OpNode o4; o4.op = "add";    o4.inputs = {xin, h3}; o4.outputs = {y};
+        fn.append_op(o1); fn.append_op(o2); fn.append_op(o3); fn.append_op(o4);
+        return y;
+    };
+    cur = add_ffn_res(cur, "a0", D_FF_A, "a0.up", "a0.dn");
+    cur = add_ffn_res(cur, "b0", D_FF_B, "b0.up", "b0.dn");
+    cur = add_ffn_res(cur, "a1", D_FF_A, "a1.up", "a1.dn");
+    cur = add_ffn_res(cur, "b1", D_FF_B, "b1.up", "b1.dn");
+    cur = add_ffn_res(cur, "a2", D_FF_A, "a2.up", "a2.dn");
+    fn.output_ids = {cur};
+    mod.functions = {fn};
+
+    auto xd = rand_vec(2 * D_MODEL, 609);
+    std::vector<float> xf(xd.begin(), xd.end());
+    auto ref = run_session(mod, "x0", xf, {2, D_MODEL}, "a2_y");
+
+    auto pipe = pass_reg.parse_pipeline(
+        "graph-loop-fold<min_cosine=0.90;max_cluster_size=3;max_distance=4;centroid=1>,weight-dedup"
+    );
+    CHECK(pipe.has_value());
+    auto rep = pipe->run(mod, tti, wl, true, op_reg);
+    CHECK(rep.has_value() && rep->verified);
+    // 10 weights (3 A-blocks + 2 B-blocks) collapsed to 4 weights (1 shared A centroid + 1 shared B)!
+    CHECK(mod.weights->tensors.size() == 4);
+
+    auto got = run_session(mod, "x0", xf, {2, D_MODEL}, "a2_y");
+    CHECK(max_abs_diff(got, ref) < 0.2f);
+}
+
 } // namespace
 
 int main() {
@@ -1617,6 +2009,9 @@ int main() {
     RUN_TEST(test_fast_cholesky_obq_ecvq_shared_fwht_and_fuse_siblings);
     RUN_TEST(test_scale_bias_preservation);
     RUN_TEST(test_fused_name_preservation_u8_scales_and_embed_rules);
+    RUN_TEST(test_loop_align_graph_loop_fold_and_solver_swap);
+    RUN_TEST(test_graph_quantize_trellis_parity);
+    RUN_TEST(test_graph_loop_fold_cluster_non_adjacent_and_centroid);
     std::cout << "\nALL " << g_passed << " KIRI C++23 OPTIMIZER TESTS PASSED!\n";
     return 0;
 }

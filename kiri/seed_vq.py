@@ -1,7 +1,7 @@
 """KIRI-Seed: Zero-Codebook E8 Voronoi Ladder & Seed-VQ Compression (KIRI v4.1).
 
 Implements:
-  - Canonical frozen `SeedVQSpec` (`E8VQSpec` alias), `SEED_VQ_PRESETS`, and
+  - Canonical frozen `SeedVQSpec`, `SEED_VQ_PRESETS`, and
     exact 0-byte `seed_vq_bytes()` footprint matching `SeedVQLinear.physical_bytes()`.
   - Overflow-free bit-exact cross-platform PRNG (`hash32_safe` + Irwin-Hall 4x uint8)
     and `C99_DECODE_REFERENCE` (CPU / CUDA / MPS / C99 / Metal bit-identical).
@@ -17,7 +17,7 @@ Implements:
     (zero `g_idx`), macro-block BLAS-3 error propagation, exact distortion
     accounting, and per-row monotonicity guard vs Block-RTN.
   - Deterministic sign-FWHT (`fwht_transform`, DCT-sign fallback for non-pow2).
-  - Drop-in `SeedVQLinear` (`E8VQLinear` alias) with packed/materialized runtime
+  - Drop-in `SeedVQLinear` with packed/materialized runtime
     modes and frozen-seed FP32 scale polish mode.
 """
 
@@ -44,8 +44,6 @@ from kiri_runtime.layers.seed_vq import (
     C_J,
     C_P,
     C_S,
-    E8VQLinear,
-    E8VQSpec,
     M1,
     M2,
     M3,
@@ -2060,7 +2058,7 @@ def encode_seed_vq_block_obq(
 
 
 # ---------------------------------------------------------------------------
-# 9. Zero-Codebook Module: `SeedVQLinear` (`E8VQLinear` alias)
+# 9. Zero-Codebook Module: `SeedVQLinear`
 # ---------------------------------------------------------------------------
 
 

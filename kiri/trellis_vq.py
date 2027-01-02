@@ -121,6 +121,19 @@ def get_trellis_lib() -> ctypes.CDLL:
             return _TRELLIS_LIB
         if _TRELLIS_FAIL_MSG is not None:
             raise RuntimeError(f"KIRI Trellis C++ kernel compilation previously failed: {_TRELLIS_FAIL_MSG}")
+        # Prefer pre-built C++23 `libkiri_optimizer` (zero JIT compile overhead).
+        try:
+            from kiri.optimizer.native_engine import find_native_optimizer_lib
+
+            opt_lib_path = find_native_optimizer_lib()
+            if opt_lib_path is not None and opt_lib_path.is_file():
+                cand = ctypes.CDLL(str(opt_lib_path))
+                if hasattr(cand, "kiri_cpu_trellis_col_obq_f64") and hasattr(cand, "kiri_cpu_trellis_build_lut"):
+                    _TRELLIS_LIB = _configure_trellis_lib(cand)
+                    _TRELLIS_LIB_PATH = opt_lib_path
+                    return _TRELLIS_LIB
+        except Exception:
+            pass
         if not _CPP_TRELLIS_PATH.is_file():
             _TRELLIS_FAIL_MSG = f"Trellis C++ source not found: {_CPP_TRELLIS_PATH}"
             raise RuntimeError(_TRELLIS_FAIL_MSG)
@@ -207,7 +220,7 @@ class TrellisVQSpec:
         if self.L not in _SUPPORTED_L:
             raise ValueError(f"Unsupported Trellis window L={self.L}; choose from {_SUPPORTED_L}")
         if self.V != 2:
-            raise ValueError(f"Only V=2 is implemented in KIRI-Trellis v1, got V={self.V}")
+            raise ValueError(f"Only V=2 is implemented in KIRI-Trellis, got V={self.V}")
         if self.k_bits < 2 or self.k_bits > 6 or self.k_bits >= self.L:
             raise ValueError(f"Invalid k_bits={self.k_bits} for L={self.L}")
         if self.codebook_mode not in _CODEBOOK_MODE_TO_ID:
@@ -636,41 +649,48 @@ def _refit_trellis_group_scales_hessian(
     scales = scales_init.to(device=dev, dtype=dt).clone()
 
     if g_eval is None:
+        u_f = u.float()
+        w_f = w_space.float()
+        sc_f = scales.float()
         for gi in range(n_g):
             c0 = gi * gs
             c1 = min(m, c0 + gs)
-            ug = u[:, c0:c1]
-            wg = w_space[:, c0:c1]
+            ug = u_f[:, c0:c1]
+            wg = w_f[:, c0:c1]
             denom = ug.square().sum(dim=1)
             numer = (wg * ug).sum(dim=1)
             valid = denom > 1e-24
-            scales[:, gi] = torch.where(valid, (numer / denom.clamp_min(1e-24)).clamp_min(1e-8), scales[:, gi])
-        return scales
+            sc_f[:, gi] = torch.where(valid, (numer / denom.clamp_min(1e-24)).clamp_min(1e-8), sc_f[:, gi])
+        return sc_f.to(dt)
 
-    g_mat = g_eval.to(device=dev, dtype=dt)
+    # Scales are quantized to FP16 / uint8_row immediately after refit, so FP32 BLAS SGEMM
+    # gives identical quantized scales at 3x speed on CPU and ~100x on CUDA GPUs.
+    u_f = u.float()
+    w_f = w_space.float()
+    sc_f = scales.float()
+    g_mat = g_eval.to(device=dev, dtype=torch.float32)
     g_mat = 0.5 * (g_mat + g_mat.T)
     col_g = torch.arange(m, device=dev) // gs
-    w_hat = u * scales[:, col_g]
-    w_g = w_space @ g_mat
+    w_hat = u_f * sc_f[:, col_g]
+    w_g = w_f @ g_mat
     wh_g = w_hat @ g_mat
 
     for _ in range(int(n_sweeps)):
         for gi in range(n_g):
             c0 = gi * gs
             c1 = min(m, c0 + gs)
-            ug = u[:, c0:c1]
+            ug = u_f[:, c0:c1]
             ug_g = ug @ g_mat[c0:c1, c0:c1]
             denom = (ug_g * ug).sum(dim=1)
-            cur_s = scales[:, gi]
+            cur_s = sc_f[:, gi]
             res_dot = ((w_g[:, c0:c1] - wh_g[:, c0:c1]) * ug).sum(dim=1)
             numer = cur_s * denom + res_dot
             valid = denom > 1e-24
             new_s = torch.where(valid, (numer / denom.clamp_min(1e-24)).clamp_min(1e-8), cur_s)
             delta = new_s - cur_s
-            if float(delta.abs().max().item()) > 0.0:
-                wh_g = wh_g + (ug * delta.unsqueeze(1)) @ g_mat[c0:c1, :]
-                scales[:, gi] = new_s
-    return scales
+            wh_g = wh_g + (ug * delta.unsqueeze(1)) @ g_mat[c0:c1, :]
+            sc_f[:, gi] = new_s
+    return sc_f.to(dt)
 
 
 def compute_asymmetric_target(
@@ -749,7 +769,9 @@ def _finalize_scales_and_decode(
     spec: TrellisVQSpec,
     g_raw_space: Optional[torch.Tensor],
     scale_refit_sweeps: int,
-) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    *,
+    need_w_hat: bool = True,
+) -> Tuple[Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
     dt = w_space.dtype
     _, m = w_space.shape
     scales = _refit_trellis_group_scales_hessian(
@@ -761,14 +783,36 @@ def _finalize_scales_and_decode(
     scale_row_out: Optional[torch.Tensor] = None
     if spec.scale_quant == "uint8_row":
         scale_row_out, scales_final = pack_row_uint8_scales(scales_f16)
+        if not need_w_hat:
+            return None, scales_final, scale_row_out
         scales_eff = unpack_row_uint8_scales(scale_row_out, scales_final).to(dt)
     else:
         scales_final = scales_f16.contiguous()
+        if not need_w_hat:
+            return None, scales_final, None
         scales_eff = scales_final.to(dt)
 
     col_g = torch.arange(m, device=w_space.device) // spec.group_size
     w_hat_space = u_full.to(dt) * scales_eff[:, col_g]
     return w_hat_space, scales_final, scale_row_out
+
+
+def _can_use_cuda_trellis(dev: torch.device, spec: TrellisVQSpec) -> bool:
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if spec.L < 10 or spec.L > 12 or spec.tile_n > 256 or (spec.L - spec.k_bits) > 10:
+        return False
+    try:
+        from kiri.kernels import cuda_trellis_nvrtc
+        if cuda_trellis_nvrtc.is_available():
+            return True
+    except Exception:
+        pass
+    try:
+        from kiri.kernels import cuda_backend
+        return bool(cuda_backend.is_available())
+    except Exception:
+        return False
 
 
 def encode_trellis_vq_obq(
@@ -780,21 +824,27 @@ def encode_trellis_vq_obq(
     scale_refit_sweeps: int = 2,
     num_threads: int = 0,
     rtn_guard: bool = False,
+    compute_weight_hat: bool = True,
 ) -> TrellisEncodeResult:
-    """Encode a 2D weight matrix `[n_out, K]` with Output-Axis Col-Trellis + 1-col OBQ."""
+    """Encode a 2D weight matrix `[n_out, K]` with Output-Axis Col-Trellis + 1-col OBQ.
+
+    Automatically dispatches to the fused CUDA shared-memory Viterbi + coalesced FP64 OBQ
+    kernel (`kiri_cuda_trellis_col_obq_f64`) when `weight` is on CUDA (`L <= 12, tile_n <= 256`),
+    and falls back to the NEON/AVX2 SIMD C++20 kernel on CPU.
+    """
     if weight.ndim != 2:
         raise ValueError(f"Expected 2D weight matrix, got {tuple(weight.shape)}")
     n_out, m = weight.shape
     dev = weight.device
     dt = torch.float64
+    use_cuda = _can_use_cuda_trellis(dev, spec)
+    work_dev = dev if use_cuda else torch.device("cpu")
 
-    lib = get_trellis_lib()
     lut_t = get_trellis_lut(spec.L, spec.codebook_mode, spec.seed)
-    lut_np = np.ascontiguousarray(lut_t.numpy(), dtype=np.float32)
 
-    w_full_orig = weight.detach().to(device="cpu", dtype=dt)
+    w_full_orig = weight.detach().to(device=work_dev, dtype=dt)
     g_raw_orig = (
-        0.5 * (gram_raw.detach().to(device="cpu", dtype=dt) + gram_raw.detach().to(device="cpu", dtype=dt).T)
+        0.5 * (gram_raw.detach().to(device=work_dev, dtype=dt) + gram_raw.detach().to(device=work_dev, dtype=dt).T)
         if gram_raw is not None
         else None
     )
@@ -802,7 +852,7 @@ def encode_trellis_vq_obq(
         torch.diagonal(g_raw_orig).clamp_min(0.0)
         if g_raw_orig is not None
         else (
-            torch.diagonal(L_gram.detach().to(device="cpu", dtype=dt) @ L_gram.detach().to(device="cpu", dtype=dt).T).clamp_min(0.0)
+            torch.diagonal(L_gram.detach().to(device=work_dev, dtype=dt) @ L_gram.detach().to(device=work_dev, dtype=dt).T).clamp_min(0.0)
             if L_gram is not None
             else None
         )
@@ -814,11 +864,11 @@ def encode_trellis_vq_obq(
     )
     sparse_nnz = int(sp_vals.numel()) if sp_vals is not None else 0
 
-    # 2. Optional deterministic sign-FWHT pre-Gaussianization
+    # 2. Optional deterministic sign-FWHT pre-Gaussianization (stays on work_dev!)
     if spec.use_fwht:
         w_space = fwht_transform(w_res_orig, seed=spec.fwht_seed, inverse=False, block_size=spec.fwht_block_size)
         if L_gram is not None:
-            l_in = L_gram.detach().to(device="cpu", dtype=dt)
+            l_in = L_gram.detach().to(device=work_dev, dtype=dt)
             g_reg_space: Optional[torch.Tensor] = _fwht_transform_gram(
                 l_in @ l_in.T, seed=spec.fwht_seed, block_size=spec.fwht_block_size
             )
@@ -832,7 +882,7 @@ def encode_trellis_vq_obq(
     else:
         w_space = w_res_orig
         if L_gram is not None:
-            l_in = L_gram.detach().to(device="cpu", dtype=dt)
+            l_in = L_gram.detach().to(device=work_dev, dtype=dt)
             g_reg_space = l_in @ l_in.T
         else:
             g_reg_space = None
@@ -842,7 +892,47 @@ def encode_trellis_vq_obq(
     n_g = trellis_n_groups(m, spec.group_size)
     code_bytes = trellis_code_bytes(n_out, m, spec.L, spec.k_bits, spec.tile_n, spec.V)
 
-    def _run_cpp(use_obq: bool) -> Tuple[np.ndarray, torch.Tensor, torch.Tensor]:
+    def _run_encoder(use_obq: bool) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if use_cuda:
+            from kiri.kernels.cuda_backend import trellis_col_obq_cuda
+
+            if use_obq and g_reg_space is not None:
+                g_eval_d = torch.diagonal(g_raw_space if g_raw_space is not None else g_reg_space).clamp_min(0.0)
+                if spec.act_order and m > 1:
+                    col_perm_list = _build_col_act_order_perm(g_eval_d, m, spec.group_size)
+                    perm_t = torch.tensor(col_perm_list, dtype=torch.long, device=work_dev)
+                    w_in_t = w_space[:, perm_t].contiguous()
+                    g_perm = g_reg_space[perm_t][:, perm_t]
+                    g_diag_t = g_eval_d[perm_t].contiguous()
+                    col_perm_t: Optional[torch.Tensor] = perm_t.to(torch.int32)
+                else:
+                    w_in_t = w_space.contiguous()
+                    g_perm = g_reg_space
+                    g_diag_t = g_eval_d.contiguous()
+                    col_perm_t = None
+                L_work = _safe_cholesky(g_perm, base_rel=1e-10)
+                L_diag_t: Optional[torch.Tensor] = torch.diagonal(L_work).contiguous()
+                K_mat_t: Optional[torch.Tensor] = torch.linalg.solve_triangular(
+                    L_work, torch.eye(m, dtype=dt, device=work_dev), upper=False
+                ).contiguous()
+            else:
+                w_in_t = w_space.contiguous()
+                L_diag_t = None
+                K_mat_t = None
+                col_perm_t = None
+                g_diag_t = (
+                    torch.diagonal(g_raw_space).clamp_min(0.0).contiguous()
+                    if g_raw_space is not None
+                    else None
+                )
+            return trellis_col_obq_cuda(
+                w_in_t, L_diag_t, K_mat_t, g_diag_t, col_perm_t, lut_t,
+                spec.L, spec.k_bits, spec.tile_n, spec.group_size,
+                rd_scale, code_bytes, n_g,
+            )
+
+        lib = get_trellis_lib()
+        lut_np = np.ascontiguousarray(lut_t.numpy(), dtype=np.float32)
         out_codes = np.zeros(code_bytes, dtype=np.uint8)
         out_scales = np.empty((n_out, n_g), dtype=np.float64)
         out_u = np.empty((n_out, m), dtype=np.float64)
@@ -901,54 +991,61 @@ def encode_trellis_vq_obq(
         )
         if rc != 0:
             raise RuntimeError(f"kiri_cpu_trellis_col_obq_f64 failed with rc={rc}")
-        return out_codes, torch.from_numpy(out_scales), torch.from_numpy(out_u)
+        return torch.from_numpy(out_codes), torch.from_numpy(out_scales), torch.from_numpy(out_u)
 
     use_obq = g_reg_space is not None
-    codes_np, sc_init_t, u_t = _run_cpp(use_obq)
+    need_hat = bool(compute_weight_hat or (use_obq and rtn_guard))
+    codes_packed, sc_init_t, u_t = _run_encoder(use_obq)
     w_hat_sp, sc_fin, sc_row = _finalize_scales_and_decode(
-        w_space, u_t, sc_init_t, spec, g_raw_space, scale_refit_sweeps
+        w_space, u_t, sc_init_t, spec, g_raw_space, scale_refit_sweeps, need_w_hat=need_hat
     )
     fallback_rows = 0
 
     if use_obq and rtn_guard:
+        assert w_hat_sp is not None
         g_eval = g_raw_space if g_raw_space is not None else g_reg_space
         assert g_eval is not None
         err_obq = float(_compute_weighted_row_err(w_hat_sp - w_space, g_eval, None).sum().item())
-        codes_rtn_np, sc_rtn_init, u_rtn_t = _run_cpp(False)
+        codes_rtn_t, sc_rtn_init, u_rtn_t = _run_encoder(False)
         w_hat_rtn, sc_rtn_fin, sc_rtn_row = _finalize_scales_and_decode(
-            w_space, u_rtn_t, sc_rtn_init, spec, g_raw_space, scale_refit_sweeps
+            w_space, u_rtn_t, sc_rtn_init, spec, g_raw_space, scale_refit_sweeps, need_w_hat=True
         )
+        assert w_hat_rtn is not None
         err_rtn = float(_compute_weighted_row_err(w_hat_rtn - w_space, g_eval, None).sum().item())
         if err_rtn < err_obq:
-            # Output-axis tiles couple rows within a tile, so guard at matrix level.
-            codes_np, u_t = codes_rtn_np, u_rtn_t
+            codes_packed, u_t = codes_rtn_t, u_rtn_t
             w_hat_sp, sc_fin, sc_row = w_hat_rtn, sc_rtn_fin, sc_rtn_row
             fallback_rows = n_out
 
-    codes_packed = torch.from_numpy(codes_np)
-    w_hat_out = (
-        fwht_transform(w_hat_sp, seed=spec.fwht_seed, inverse=True, block_size=spec.fwht_block_size)
-        if spec.use_fwht
-        else w_hat_sp
-    )
-    w_hat_out = apply_sparse_csr_to_dense(w_hat_out, sp_row_ptr, sp_col_idx, sp_vals)
-    g_eval_orig = g_raw_orig if g_raw_orig is not None else (
-        L_gram.detach().to(device="cpu", dtype=dt) @ L_gram.detach().to(device="cpu", dtype=dt).T
-        if L_gram is not None else None
-    )
-    if g_eval_orig is not None:
-        d_val = 0.5 * float(_compute_weighted_row_err(w_hat_out - w_full_orig, g_eval_orig, None).sum().item())
+    if compute_weight_hat:
+        assert w_hat_sp is not None
+        w_hat_out = (
+            fwht_transform(w_hat_sp, seed=spec.fwht_seed, inverse=True, block_size=spec.fwht_block_size)
+            if spec.use_fwht
+            else w_hat_sp
+        )
+        w_hat_out = apply_sparse_csr_to_dense(w_hat_out, sp_row_ptr, sp_col_idx, sp_vals)
+        g_eval_orig = g_raw_orig if g_raw_orig is not None else (
+            L_gram.detach().to(device=work_dev, dtype=dt) @ L_gram.detach().to(device=work_dev, dtype=dt).T
+            if L_gram is not None else None
+        )
+        if g_eval_orig is not None:
+            d_val = 0.5 * float(_compute_weighted_row_err(w_hat_out - w_full_orig, g_eval_orig, None).sum().item())
+        else:
+            d_val = 0.5 * float((w_hat_out - w_full_orig).square().sum().item())
+        w_hat_ret = w_hat_out.to(device=dev, dtype=weight.dtype)
     else:
-        d_val = 0.5 * float((w_hat_out - w_full_orig).square().sum().item())
+        d_val = 0.0
+        w_hat_ret = torch.empty(0, device=dev, dtype=weight.dtype)
 
     return TrellisEncodeResult(
-        weight_hat=w_hat_out.to(device=dev, dtype=weight.dtype),
-        codes_packed=codes_packed,
-        scales=sc_fin,
-        scale_row=sc_row,
-        sp_row_ptr=sp_row_ptr,
-        sp_col_idx=sp_col_idx,
-        sp_vals=sp_vals,
+        weight_hat=w_hat_ret,
+        codes_packed=codes_packed.to(device=dev),
+        scales=sc_fin.to(device=dev),
+        scale_row=sc_row.to(device=dev) if sc_row is not None else None,
+        sp_row_ptr=sp_row_ptr.to(device=dev) if sp_row_ptr is not None else None,
+        sp_col_idx=sp_col_idx.to(device=dev) if sp_col_idx is not None else None,
+        sp_vals=sp_vals.to(device=dev) if sp_vals is not None else None,
         data_distortion=d_val,
         fallback_rows=fallback_rows,
         sparse_nnz=sparse_nnz,
@@ -1120,6 +1217,7 @@ class TrellisVQLinear(nn.Module):
         scale_refit_sweeps: int = 2,
         num_threads: int = 0,
         rtn_guard: bool = False,
+        compute_weight_hat: bool = True,
     ) -> Tuple["TrellisVQLinear", TrellisEncodeResult]:
         w = weight_override if weight_override is not None else linear.weight.data
         res = encode_trellis_vq_obq(
@@ -1130,6 +1228,7 @@ class TrellisVQLinear(nn.Module):
             scale_refit_sweeps=scale_refit_sweeps,
             num_threads=num_threads,
             rtn_guard=rtn_guard,
+            compute_weight_hat=compute_weight_hat,
         )
         mod = cls(
             in_features=linear.in_features,
@@ -1163,8 +1262,9 @@ class TrellisVQLinear(nn.Module):
         if self.spec.use_fwht:
             w = fwht_transform(w, seed=self.spec.fwht_seed, inverse=True, block_size=self.spec.fwht_block_size)
         w = apply_sparse_csr_to_dense(w, self.sp_row_ptr, self.sp_col_idx, self.sp_vals)
-        if device is not None or w.dtype != dtype:
-            w = w.to(device=device if device is not None else w.device, dtype=dtype)
+        target_dev = device if device is not None else self.codes_packed.device
+        if w.device != target_dev or w.dtype != dtype:
+            w = w.to(device=target_dev, dtype=dtype)
         return w
 
     def physical_bytes(self) -> int:

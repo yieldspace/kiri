@@ -398,23 +398,3 @@ def generate_qwen3_greedy(
         out.append(next_tok)
         pos += 1
     return out
-
-
-# Register `qwen3` arch backend in kiri_runtime so `kiri.runtime.load(...)` reloads Qwen3 seamlessly
-def _register_qwen3_backend() -> None:
-    try:
-        from kiri.checkpoint import register_arch_backend
-
-        def _detect(m: nn.Module) -> bool:
-            return isinstance(m, Qwen3ForCausalLM)
-
-        def _factory(meta: Dict[str, Any]) -> nn.Module:
-            cfg_d = meta.get("qwen3_config") or meta.get("config") or {}
-            return Qwen3ForCausalLM(Qwen3Config.from_dict(cfg_d))
-
-        register_arch_backend("qwen3", _detect, _factory)
-    except Exception:
-        pass
-
-
-_register_qwen3_backend()

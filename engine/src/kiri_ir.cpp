@@ -828,7 +828,7 @@ void IRFunction::compact_and_renumber() {
 std::expected<kiri::GraphIR, std::string> IRFunction::to_runtime_graph_ir() const {
     kiri::GraphIR g;
     g.format = "kiri_graph_ir";
-    g.version = 1;
+    g.version = 2;
     g.name = name;
     g.arena_bytes = arena_bytes;
     g.naive_bytes = naive_bytes;
@@ -1110,8 +1110,6 @@ std::expected<IRFunction, std::string> IRFunction::from_json_value(
 
 kiri::json::Value IRFunction::to_json_value() const {
     kiri::json::Value obj = make_json_object();
-    json_set(obj, "format", make_json_string("kiri_graph_ir"));
-    json_set(obj, "version", make_json_int(1));
     json_set(obj, "name", make_json_string(name));
     json_set(obj, "arena_bytes", make_json_int(static_cast<int64_t>(arena_bytes)));
     json_set(obj, "naive_bytes", make_json_int(static_cast<int64_t>(naive_bytes)));
@@ -1230,61 +1228,57 @@ std::expected<IRModule, std::string> IRModule::from_json(std::string_view json_s
 
     IRModule mod;
     mod.format = root.get_string("format", "kiri_graph_ir");
-    mod.version = static_cast<int>(root.get_int("version", 1));
+    if (const auto* v = root.find("version"); v && (!v->is_int() || v->as_int() != 2)) {
+        return std::unexpected("Unsupported Graph IR version (expected version 2)");
+    }
+    mod.version = 2;
     mod.name = root.get_string("name", "kiri_model");
     if (const auto* p = root.find("pipeline")) mod.pipeline = *p;
     if (const auto* m = root.find("metadata")) mod.metadata = *m;
 
-    if (const auto* fns = root.find("functions"); mod.version == 2 || (fns && fns->is_object())) {
-        if (!fns || !fns->is_object() || fns->obj_val.empty()) {
-            return std::unexpected("Graph IR v2 bundle must contain a non-empty 'functions' object");
-        }
-        mod.version = 2;
-        mod.default_function = root.get_string("default_function", fns->obj_val.front().first);
-        for (const auto& [fname, fval] : fns->obj_val) {
-            auto fn = IRFunction::from_json_value(fval, fname);
-            if (!fn) return std::unexpected("function '" + fname + "': " + fn.error());
-            fn->name = fname;
-            mod.functions.push_back(std::move(*fn));
-        }
-    } else {
-        auto fn = IRFunction::from_json_value(root, mod.name);
-        if (!fn) return std::unexpected(fn.error());
-        mod.default_function = fn->name;
+    const auto* fns = root.find("functions");
+    if (!fns || !fns->is_object() || fns->obj_val.empty()) {
+        return std::unexpected("Graph IR must contain a non-empty 'functions' object");
+    }
+    mod.default_function = root.get_string("default_function", fns->obj_val.front().first);
+    for (const auto& [fname, fval] : fns->obj_val) {
+        auto fn = IRFunction::from_json_value(fval, fname);
+        if (!fn) return std::unexpected("function '" + fname + "': " + fn.error());
+        fn->name = fname;
         mod.functions.push_back(std::move(*fn));
     }
     return mod;
 }
 
 std::string IRModule::to_json(bool pretty) const {
-    if (version == 2) {
-        kiri::json::Value root = make_json_object();
-        json_set(root, "format", make_json_string(format));
-        json_set(root, "version", make_json_int(2));
-        json_set(root, "name", make_json_string(name));
-        json_set(root, "default_function", make_json_string(
-            default_function.empty() && !functions.empty() ? functions.front().name : default_function
-        ));
-        kiri::json::Value fns = make_json_object();
+    kiri::json::Value root = make_json_object();
+    json_set(root, "format", make_json_string(format));
+    json_set(root, "version", make_json_int(2));
+    json_set(root, "name", make_json_string(name));
+    std::string def_fn = default_function;
+    if (!functions.empty()) {
+        bool found = false;
         for (const auto& fn : functions) {
-            json_set(fns, fn.name, fn.to_json_value());
+            if (fn.name == def_fn) { found = true; break; }
         }
-        json_set(root, "functions", std::move(fns));
-        if (!pipeline.is_null()) json_set(root, "pipeline", pipeline);
-        if (!metadata.is_null()) json_set(root, "metadata", metadata);
-        return json_stringify(root, pretty);
+        if (!found) def_fn = functions.front().name;
     }
-
-    if (functions.empty()) {
-        kiri::json::Value root = make_json_object();
-        json_set(root, "format", make_json_string(format));
-        json_set(root, "version", make_json_int(1));
-        json_set(root, "name", make_json_string(name));
-        return json_stringify(root, pretty);
+    json_set(root, "default_function", make_json_string(def_fn));
+    kiri::json::Value fns = make_json_object();
+    for (const auto& fn : functions) {
+        json_set(fns, fn.name, fn.to_json_value());
     }
-    kiri::json::Value doc = functions.front().to_json_value();
-    if (!metadata.is_null()) json_set(doc, "metadata", metadata);
-    return json_stringify(doc, pretty);
+    json_set(root, "functions", std::move(fns));
+    if (!pipeline.is_null()) {
+        json_set(root, "pipeline", pipeline);
+    } else {
+        kiri::json::Value pipe = make_json_object();
+        json_set(pipe, "type", make_json_string("single"));
+        json_set(pipe, "function", make_json_string(def_fn));
+        json_set(root, "pipeline", std::move(pipe));
+    }
+    if (!metadata.is_null()) json_set(root, "metadata", metadata);
+    return json_stringify(root, pretty);
 }
 
 std::expected<IRModule, std::string> IRModule::load_from_files(

@@ -1,7 +1,7 @@
 """KIRI-Q Extreme Compression Core (Track A, KIRI v4.0).
 
 Implements:
-  - Canonical `QuantSpec` (`QuantConfig` alias) and exact `weight_bytes()`
+  - Canonical `QuantSpec` and exact `weight_bytes()`
   - Groupwise RTN quantization with optional 1D MSE clip-ratio search
   - Theorem 3: Zero-refactorization Reverse-Order Cholesky-OBQ (exact `act_order`
     support with zero `g_idx` overhead, block BLAS-3 updates, per-row RTN guard)
@@ -35,7 +35,6 @@ _HOMOGENEOUS_2H_ACTS = frozenset({"squared_relu"})
 
 
 from kiri_runtime.layers.quant import (
-    QuantConfig,
     QuantSpec,
     QuantizedConv1d,
     QuantizedEmbedding,

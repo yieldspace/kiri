@@ -1,6 +1,6 @@
 """Live TargetTransformInfo (TTI) Calibration from real `kiri-runtime` v2 microbenchmarks.
 
-Zero PyTorch dependency — uses only NumPy + `kiri_runtime.NativeSession` to measure
+Zero PyTorch dependency — uses only NumPy + `kiri_runtime.Session` to measure
 actual `launch_overhead_us`, `mem_bandwidth_bps`, `peak_flops_fp16`, per-bit-width
 `dequant_overhead` (`linear` / `w8_linear` / `w4_linear` / `e8_linear`), and target
 capabilities (`supports_f16_arena`, `supports_fused_act`, `supports_fused_residual`,
@@ -37,6 +37,18 @@ def _save_st(tensors: Dict[str, np.ndarray], path: Path) -> None:
     save_file({k: np.ascontiguousarray(v) for k, v in tensors.items()}, str(path))
 
 
+def _wrap_ir(name: str, fn_doc: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "format": "kiri_graph_ir",
+        "version": 2,
+        "name": name,
+        "default_function": "main",
+        "functions": {"main": {"name": "main", **fn_doc}},
+        "pipeline": {"type": "single", "function": "main"},
+        "metadata": {},
+    }
+
+
 def _bench_graph(
     ir: Dict[str, Any],
     weights: Dict[str, np.ndarray],
@@ -46,13 +58,13 @@ def _bench_graph(
     warmup: int = 3,
     iters: int = 15,
 ) -> Tuple[float, str, str]:
-    from kiri_runtime import NativeSession
+    from kiri_runtime import Session
 
     with tempfile.TemporaryDirectory(prefix="kiri_tti_") as td:
         tdp = Path(td)
         (tdp / "kiri_graph.json").write_text(json.dumps(ir), encoding="utf-8")
         _save_st(weights, tdp / "model.safetensors")
-        with NativeSession.load(tdp, device=device) as sess:
+        with Session.load(tdp, device=device) as sess:
             lat_us = _time_session(sess, inputs, warmup=warmup, iters=iters)
             return lat_us, sess.backend, sess.device_name
 
@@ -96,18 +108,18 @@ def calibrate_target(
     iters = 8 if quick else 20
 
     # 1. Launch overhead (tiny 1-op scale)
-    launch_ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
-        "name": "tti_launch",
-        "inputs": [0],
-        "outputs": [1],
-        "tensors": [
-            {"id": 0, "name": "x", "dtype": "f32", "shape": [1, 64]},
-            {"id": 1, "name": "y", "dtype": "f32", "shape": [1, 64]},
-        ],
-        "ops": [{"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 1.01}}],
-    }
+    launch_ir = _wrap_ir(
+        "tti_launch",
+        {
+            "inputs": [0],
+            "outputs": [1],
+            "tensors": [
+                {"id": 0, "name": "x", "dtype": "f32", "shape": [1, 64]},
+                {"id": 1, "name": "y", "dtype": "f32", "shape": [1, 64]},
+            ],
+            "ops": [{"op": "scale", "inputs": [0], "outputs": [1], "weights": {}, "attrs": {"alpha": 1.01}}],
+        },
+    )
     x_tiny = rng.standard_normal((1, 64)).astype(np.float32)
     launch_us, resolved_backend, dev_name = _bench_graph(
         launch_ir, {}, {"x": x_tiny}, device=device, warmup=warmup, iters=iters
@@ -116,18 +128,18 @@ def calibrate_target(
     # 2. Memory bandwidth (M=1 FP32 linear, weight-read dominated)
     bw_w = (rng.standard_normal((bw_n, bw_k)) * 0.02).astype(np.float32)
     bw_x = rng.standard_normal((1, bw_k)).astype(np.float32)
-    bw_ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
-        "name": "tti_bw",
-        "inputs": [0],
-        "outputs": [1],
-        "tensors": [
-            {"id": 0, "name": "x", "dtype": "f32", "shape": [1, bw_k]},
-            {"id": 1, "name": "y", "dtype": "f32", "shape": [1, bw_n]},
-        ],
-        "ops": [{"op": "linear", "inputs": [0], "outputs": [1], "weights": {"weight": "w"}, "attrs": {}}],
-    }
+    bw_ir = _wrap_ir(
+        "tti_bw",
+        {
+            "inputs": [0],
+            "outputs": [1],
+            "tensors": [
+                {"id": 0, "name": "x", "dtype": "f32", "shape": [1, bw_k]},
+                {"id": 1, "name": "y", "dtype": "f32", "shape": [1, bw_n]},
+            ],
+            "ops": [{"op": "linear", "inputs": [0], "outputs": [1], "weights": {"weight": "w"}, "attrs": {}}],
+        },
+    )
     bw_lat_us, _, _ = _bench_graph(bw_ir, {"w": bw_w}, {"x": bw_x}, device=device, warmup=warmup, iters=iters)
     bw_bytes = float(bw_w.nbytes + bw_x.nbytes + bw_n * 4)
     eff_bw_us = max(1.0, bw_lat_us - launch_us)
@@ -136,18 +148,18 @@ def calibrate_target(
     # 3. Compute peak (M=32/64 dense FP16 linear)
     cmp_w_f16 = (rng.standard_normal((cmp_n, cmp_k)) * 0.02).astype(np.float16)
     cmp_x_f16 = rng.standard_normal((cmp_m, cmp_k)).astype(np.float16)
-    cmp_ir_f16 = {
-        "format": "kiri_graph_ir",
-        "version": 1,
-        "name": "tti_flops_f16",
-        "inputs": [0],
-        "outputs": [1],
-        "tensors": [
-            {"id": 0, "name": "x", "dtype": "f16", "shape": [cmp_m, cmp_k]},
-            {"id": 1, "name": "y", "dtype": "f16", "shape": [cmp_m, cmp_n]},
-        ],
-        "ops": [{"op": "linear", "inputs": [0], "outputs": [1], "weights": {"weight": "w"}, "attrs": {}}],
-    }
+    cmp_ir_f16 = _wrap_ir(
+        "tti_flops_f16",
+        {
+            "inputs": [0],
+            "outputs": [1],
+            "tensors": [
+                {"id": 0, "name": "x", "dtype": "f16", "shape": [cmp_m, cmp_k]},
+                {"id": 1, "name": "y", "dtype": "f16", "shape": [cmp_m, cmp_n]},
+            ],
+            "ops": [{"op": "linear", "inputs": [0], "outputs": [1], "weights": {"weight": "w"}, "attrs": {}}],
+        },
+    )
     supports_f16_arena = False
     try:
         cmp_lat_us, _, _ = _bench_graph(
@@ -161,8 +173,8 @@ def calibrate_target(
         cmp_w_f32 = cmp_w_f16.astype(np.float32)
         cmp_x_f32 = cmp_x_f16.astype(np.float32)
         cmp_ir_f32 = json.loads(json.dumps(cmp_ir_f16))
-        cmp_ir_f32["tensors"][0]["dtype"] = "f32"
-        cmp_ir_f32["tensors"][1]["dtype"] = "f32"
+        cmp_ir_f32["functions"]["main"]["tensors"][0]["dtype"] = "f32"
+        cmp_ir_f32["functions"]["main"]["tensors"][1]["dtype"] = "f32"
         cmp_lat_us, _, _ = _bench_graph(
             cmp_ir_f32, {"w": cmp_w_f32}, {"x": cmp_x_f32}, device=device, warmup=warmup, iters=iters
         )
@@ -176,18 +188,18 @@ def calibrate_target(
     n_g = dq_k // gs
 
     def _make_lin_ir(op_name: str, weights_map: Dict[str, str], attrs: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "format": "kiri_graph_ir",
-            "version": 1,
-            "name": f"tti_{op_name}",
-            "inputs": [0],
-            "outputs": [1],
-            "tensors": [
-                {"id": 0, "name": "x", "dtype": "f32", "shape": [1, dq_k]},
-                {"id": 1, "name": "y", "dtype": "f32", "shape": [1, dq_n]},
-            ],
-            "ops": [{"op": op_name, "inputs": [0], "outputs": [1], "weights": weights_map, "attrs": attrs}],
-        }
+        return _wrap_ir(
+            f"tti_{op_name}",
+            {
+                "inputs": [0],
+                "outputs": [1],
+                "tensors": [
+                    {"id": 0, "name": "x", "dtype": "f32", "shape": [1, dq_k]},
+                    {"id": 1, "name": "y", "dtype": "f32", "shape": [1, dq_n]},
+                ],
+                "ops": [{"op": op_name, "inputs": [0], "outputs": [1], "weights": weights_map, "attrs": attrs}],
+            },
+        )
 
     def _fit_deq(lat_us: float, w_bytes: int) -> float:
         t_mem_us = (float(w_bytes + x_dq.nbytes + dq_n * 4) / mem_bw_bps) * 1e6
@@ -233,23 +245,23 @@ def calibrate_target(
         {"x": x_dq}, device=device,
     )
     supports_fused_res = _probe_supported(
-        {
-            "format": "kiri_graph_ir",
-            "version": 1,
-            "name": "tti_fused_res",
-            "inputs": [0, 1],
-            "outputs": [2],
-            "tensors": [
-                {"id": 0, "name": "x", "dtype": "f32", "shape": [1, dq_k]},
-                {"id": 1, "name": "r", "dtype": "f32", "shape": [1, dq_n]},
-                {"id": 2, "name": "y", "dtype": "f32", "shape": [1, dq_n]},
-            ],
-            "ops": [{
-                "op": "w8_linear", "inputs": [0, 1], "outputs": [2],
-                "weights": {"qweight": "q", "scales": "s"},
-                "attrs": {"group_size": gs, "symmetric": True, "fused_residual": True, "fused_residual_alpha": 1.0},
-            }],
-        },
+        _wrap_ir(
+            "tti_fused_res",
+            {
+                "inputs": [0, 1],
+                "outputs": [2],
+                "tensors": [
+                    {"id": 0, "name": "x", "dtype": "f32", "shape": [1, dq_k]},
+                    {"id": 1, "name": "r", "dtype": "f32", "shape": [1, dq_n]},
+                    {"id": 2, "name": "y", "dtype": "f32", "shape": [1, dq_n]},
+                ],
+                "ops": [{
+                    "op": "w8_linear", "inputs": [0, 1], "outputs": [2],
+                    "weights": {"qweight": "q", "scales": "s"},
+                    "attrs": {"group_size": gs, "symmetric": True, "fused_residual": True, "fused_residual_alpha": 1.0},
+                }],
+            },
+        ),
         {"q": rng.integers(-127, 127, (dq_n, dq_k), dtype=np.int8), "s": np.full((dq_n, n_g), 0.01, dtype=np.float16)},
         {"x": x_dq, "r": np.zeros((1, dq_n), dtype=np.float32)}, device=device,
     )

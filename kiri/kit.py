@@ -53,6 +53,7 @@ import torch.nn.functional as F
 from kiri.polish import enable_qat_ste, finalize_qat_ste
 from kiri.quant import (
     QuantSpec,
+    QuantizedConv1d,
     QuantizedEmbedding,
     QuantizedLinear,
     pack_int4,
@@ -65,7 +66,28 @@ from kiri.rate_alloc import (
     collect_output_fisher,
     linear_mode_bytes,
 )
-from kiri.seed_vq import SeedVQLinear, SeedVQSpec, encode_seed_vq_block_obq
+from kiri.loop_fold import (
+    DiagonalAdaptedLoopLinear,
+    IsomorphicContainerReport,
+    IsomorphicPair,
+    LoopFoldReport,
+    QuantizedLowRankLinear,
+    SharedLoopBlock,
+    SharedLoopSubBlock,
+    align_attention_weights,
+    align_block_gauge,
+    align_gated_mlp_weights,
+    allocate_hybrid_loop_rates,
+    block_mode_bytes,
+    block_physical_bytes,
+    collect_block_output_fisher,
+    compute_joint_centroid_target,
+    detect_isomorphic_blocks,
+    fold_blocks_hybrid,
+    quantize_blocks_hybrid_asymmetric,
+    select_similarity_anchors,
+)
+from kiri.seed_vq import SeedVQConv1d, SeedVQLinear, SeedVQSpec, encode_seed_vq_block_obq
 from kiri.sites import get_module_by_path, set_module_by_path
 
 __all__ = [
@@ -75,16 +97,10 @@ __all__ = [
     "ZipfMixedEmbedding",
     # Export & adapter framework
     "GraphFn",
-    "GraphFunction",
     "ModelAdapter",
     "TraceableRMSNorm",
     "ConstTensor",
     "OneHotStepTable",
-    "TraceableResidualBypass",
-    "is_sub_block_bypass",
-    "is_residual_bypass_block",
-    "is_affine_bypass_ffn",
-    "make_sub_block_const",
     "choose_safe_trace_len",
     "extract_anchor_1",
     "bundle_runtime_summary",
@@ -113,6 +129,24 @@ __all__ = [
     "apply_cross_residual",
     "refine_trellis_codes",
     "polish_model",
+    # Inter-layer loop folding
+    "IsomorphicPair",
+    "IsomorphicContainerReport",
+    "LoopFoldReport",
+    "SharedLoopBlock",
+    "SharedLoopSubBlock",
+    "DiagonalAdaptedLoopLinear",
+    "QuantizedLowRankLinear",
+    "detect_isomorphic_blocks",
+    "align_gated_mlp_weights",
+    "align_attention_weights",
+    "align_block_gauge",
+    "collect_block_output_fisher",
+    "compute_joint_centroid_target",
+    "select_similarity_anchors",
+    "allocate_hybrid_loop_rates",
+    "quantize_blocks_hybrid_asymmetric",
+    "fold_blocks_hybrid",
     "hf_mr_stft_loss",
     "compute_jacobian_metric",
     "spectral_band_report",
@@ -269,75 +303,6 @@ class OneHotStepTable(nn.Module):
         one_hot = next_pos_state - pos_state
         row = self.lookup(one_hot)
         return row, next_pos_state, one_hot
-
-
-def is_sub_block_bypass(mod: Optional[nn.Module]) -> bool:
-    return mod is not None and mod.__class__.__name__ == "SubBlockBypass" and hasattr(mod, "mode")
-
-
-def is_residual_bypass_block(mod: Optional[nn.Module]) -> bool:
-    return mod is not None and mod.__class__.__name__ == "ResidualBypassBlock" and hasattr(mod, "mode")
-
-
-def is_affine_bypass_ffn(mod: Optional[nn.Module]) -> bool:
-    return (
-        mod is not None
-        and mod.__class__.__name__ == "AffineBypassFFN"
-        and hasattr(mod, "bypass_a")
-        and hasattr(mod, "bypass_b")
-    )
-
-
-def make_sub_block_const(mod: nn.Module, *, scale: float = 1.0) -> Optional[ConstTensor]:
-    """Build a traceable constant emitter for `SubBlockBypass(mode='const')`, or None for `zero`."""
-    if not is_sub_block_bypass(mod):
-        return None
-    if getattr(mod, "mode", "zero") == "const" and getattr(mod, "const_vec", None) is not None:
-        vec = mod.const_vec.detach().float() * float(scale)
-        return ConstTensor(vec.reshape(1, 1, -1))
-    return None
-
-
-class TraceableResidualBypass(nn.Module):
-    """Traceable adapter for `ResidualBypassBlock` (`identity`, `affine`, `low_rank`, `const`)."""
-
-    def __init__(self, block: nn.Module) -> None:
-        super().__init__()
-        self.mode = str(getattr(block, "mode", "identity"))
-        self.scale_const: Optional[ConstTensor] = None
-        self.bias_const: Optional[ConstTensor] = None
-        self.proj_a: Optional[nn.Module] = None
-        self.proj_b: Optional[nn.Module] = None
-        if self.mode == "affine":
-            if getattr(block, "scale", None) is not None:
-                self.scale_const = ConstTensor(block.scale.detach().float().reshape(1, 1, -1))
-            if getattr(block, "bias", None) is not None:
-                self.bias_const = ConstTensor(block.bias.detach().float().reshape(1, 1, -1))
-        elif self.mode == "low_rank":
-            self.proj_a = getattr(block, "proj_a", None)
-            self.proj_b = getattr(block, "proj_b", None)
-            if getattr(block, "bias", None) is not None:
-                self.bias_const = ConstTensor(block.bias.detach().float().reshape(1, 1, -1))
-        elif self.mode == "const":
-            if getattr(block, "bias", None) is not None:
-                self.bias_const = ConstTensor(block.bias.detach().float().reshape(1, 1, -1))
-
-    def forward(self, x: torch.Tensor, anchor_1: torch.Tensor) -> torch.Tensor:
-        if self.mode == "identity":
-            return x
-        if self.mode == "affine":
-            y = x * self.scale_const(anchor_1) if self.scale_const is not None else x
-            if self.bias_const is not None:
-                y = y + self.bias_const(anchor_1)
-            return y
-        if self.mode == "low_rank" and self.proj_a is not None and self.proj_b is not None:
-            y = x + self.proj_b(self.proj_a(x))
-            if self.bias_const is not None:
-                y = y + self.bias_const(anchor_1)
-            return y
-        if self.mode == "const" and self.bias_const is not None:
-            return x * 0.0 + self.bias_const(anchor_1)
-        return x
 
 
 class _UnitRMSNorm(nn.Module):
@@ -768,12 +733,12 @@ def verify_bundle_functions(
     *,
     device: str = "auto",
 ) -> Dict[str, Any]:
-    """Verify exported Graph IR v2 bundle functions against PyTorch reference outputs."""
+    """Verify exported Graph IR bundle functions against PyTorch reference outputs."""
     kr = import_kiri_runtime()
     bp = Path(bundle_dir)
     graph_path = bp / "kiri_graph.json" if bp.is_dir() else bp
     report: Dict[str, Any] = {}
-    with kr.BundleSession.load(graph_path, device=device) as bs:
+    with kr.Session.load(graph_path, device=device) as bs:
         for fn_name, feeds, expected in calls:
             np_feeds = {k: _to_numpy(v) for k, v in feeds.items()}
             got_all = bs.call(fn_name, np_feeds)
@@ -840,80 +805,105 @@ def parse_latency_budget(raw: Union[str, float, int]) -> float:
     return val
 
 
+def _map_scale_format(scale_format: Optional[str]) -> Optional[str]:
+    if not scale_format:
+        return None
+    sf = str(scale_format).strip().lower()
+    if sf == "compact":
+        return "uint8_row"
+    if sf in ("fp16", "f16"):
+        return "f16"
+    return sf
+
+
 def build_opt_pipeline(
     *,
     opt_level: str = "O3",
     passes: Optional[str] = None,
     precision: Optional[str] = None,
-    embed_precision: Optional[str] = None,
-    fp16: bool = False,
-    residual_rank: Optional[int] = None,
+    embedding_precision: Optional[str] = None,
+    auto_fp16: bool = False,
+    low_rank_residual: Optional[int] = None,
     entropy_weight: Optional[float] = None,
-    quant_effort: str = "balanced",
-    min_quant_params: Optional[int] = None,
+    effort: str = "balanced",
+    min_layer_size: Optional[int] = None,
     layer_rules: Optional[str] = None,
-    embed_rules: Optional[str] = None,
-    scale_quant: Optional[str] = None,
+    embedding_rules: Optional[str] = None,
+    scale_format: Optional[str] = None,
     protect: Optional[str] = None,
     group_size: Optional[int] = None,
     size_budget: Optional[Union[str, float, int]] = None,
     latency_budget: Optional[Union[str, float, int]] = None,
-    no_shared_fwht: bool = False,
-    no_obq: bool = False,
-    no_fwht: bool = False,
-    has_calib: bool = False,
-    no_const_fold: bool = False,
-    prune_width: Optional[float] = None,
-    fuse_siblings: bool = False,
-    optimize_conv: bool = False,
-    prune_conv: Optional[float] = None,
-    skip_blocks: Optional[float] = None,
-    keep_blocks: Optional[float] = None,
+    no_shared_rotation: bool = False,
+    no_error_compensation: bool = False,
+    no_rotation: bool = False,
+    has_calibration_data: bool = False,
+    no_constant_folding: bool = False,
+    fold_loops: bool = False,
+    loop_min_similarity: Optional[float] = None,
+    loop_cluster_size: Optional[int] = None,
+    loop_max_distance: Optional[int] = None,
+    keep_mlp_width: Optional[float] = None,
+    merge_parallel_linears: bool = False,
+    conv1x1_to_linear: bool = False,
+    keep_conv_channels: Optional[float] = None,
+    drop_redundant_blocks: Optional[float] = None,
+    keep_block_ratio: Optional[float] = None,
     threads: int = 0,
 ) -> str:
     pipeline = passes or opt_level
     prefix: List[str] = []
     protect_opt = f";protect={protect}" if protect else ""
-    has_quant_stage = bool(embed_precision or precision or layer_rules)
+    eff_scale_quant = _map_scale_format(scale_format)
+    has_quant_stage = bool(embedding_precision or precision or layer_rules)
 
-    if optimize_conv or prune_conv is not None:
-        copts = [f"lower_pointwise={1 if optimize_conv else 0}"]
-        if prune_conv is not None:
-            copts.append(f"budget={prune_conv}")
+    if conv1x1_to_linear or keep_conv_channels is not None:
+        copts = [f"lower_pointwise={1 if conv1x1_to_linear else 0}"]
+        if keep_conv_channels is not None:
+            copts.append(f"budget={keep_conv_channels}")
         prefix.append(f"graph-conv1d-opt<{';'.join(copts)}{protect_opt}>")
-    if skip_blocks is not None or keep_blocks is not None:
+    if drop_redundant_blocks is not None or keep_block_ratio is not None:
         bopts = []
-        if skip_blocks is not None:
-            bopts.append(f"max_ratio={skip_blocks}")
-        if keep_blocks is not None:
-            bopts.append(f"keep_ratio={keep_blocks}")
+        if drop_redundant_blocks is not None:
+            bopts.append(f"max_ratio={drop_redundant_blocks}")
+        if keep_block_ratio is not None:
+            bopts.append(f"keep_ratio={keep_block_ratio}")
         prefix.append(f"graph-block-bypass<{';'.join(bopts)}{protect_opt}>")
-    if has_calib and not no_const_fold:
+    if has_calibration_data and not no_constant_folding:
         prefix.append("graph-const-fold")
-    if prune_width is not None:
-        prefix.append(f"graph-width-carve<budget={prune_width}{protect_opt}>")
-    if has_quant_stage or fuse_siblings:
+    if fold_loops or loop_min_similarity is not None or loop_cluster_size is not None or loop_max_distance is not None:
+        lopts = ["align_gauge=1", "keep_own_norms=1", "centroid=1"]
+        if loop_min_similarity is not None:
+            lopts.append(f"min_cosine={loop_min_similarity}")
+        if loop_cluster_size is not None:
+            lopts.append(f"max_cluster_size={int(loop_cluster_size)}")
+        if loop_max_distance is not None:
+            lopts.append(f"max_distance={int(loop_max_distance)}")
+        prefix.append(f"graph-loop-fold<{';'.join(lopts)}{protect_opt}>")
+    if keep_mlp_width is not None:
+        prefix.append(f"graph-width-carve<budget={keep_mlp_width}{protect_opt}>")
+    if has_quant_stage or merge_parallel_linears:
         prefix.extend(["dce", "identity-elim", "cse", "algebraic-simplify"])
-    if fuse_siblings:
+    if merge_parallel_linears:
         fopts = ["force=1"]
         if layer_rules:
             fopts.append(f"rules={layer_rules}")
         prefix.append(f"horizontal-linear-fuse<{';'.join(fopts)}{protect_opt}>")
-    if embed_precision or embed_rules:
-        eopts = [f"mode={embed_precision or '2bit'}"]
+    if embedding_precision or embedding_rules:
+        eopts = [f"mode={embedding_precision or '2bit'}"]
         if group_size is not None:
             eopts.append(f"group_size={group_size}")
-        if min_quant_params is not None:
-            eopts.append(f"min_elements={min_quant_params}")
-        if scale_quant:
-            eopts.append(f"scale_quant={scale_quant}")
-        if quant_effort:
-            eopts.append(f"effort={quant_effort}")
-        if embed_rules:
-            eopts.append(f"rules={embed_rules}")
-        if no_obq:
+        if min_layer_size is not None:
+            eopts.append(f"min_elements={min_layer_size}")
+        if eff_scale_quant:
+            eopts.append(f"scale_quant={eff_scale_quant}")
+        if effort:
+            eopts.append(f"effort={effort}")
+        if embedding_rules:
+            eopts.append(f"rules={embedding_rules}")
+        if no_error_compensation:
             eopts.append("use_obq=0")
-        if no_fwht:
+        if no_rotation:
             eopts.append("use_fwht=0")
         if threads and threads > 0:
             eopts.append(f"threads={int(threads)}")
@@ -922,23 +912,23 @@ def build_opt_pipeline(
         qopts = [f"mode={precision or '2bit'}"]
         if group_size is not None:
             qopts.append(f"group_size={group_size}")
-        if residual_rank is not None:
-            qopts.append(f"lrq_rank={residual_rank}")
+        if low_rank_residual is not None:
+            qopts.append(f"lrq_rank={low_rank_residual}")
         if entropy_weight is not None:
             qopts.append(f"ecvq_lambda={entropy_weight}")
-        if quant_effort:
-            qopts.append(f"effort={quant_effort}")
-        if scale_quant:
-            qopts.append(f"scale_quant={scale_quant}")
-        if min_quant_params is not None:
-            qopts.append(f"min_elements={min_quant_params}")
+        if effort:
+            qopts.append(f"effort={effort}")
+        if eff_scale_quant:
+            qopts.append(f"scale_quant={eff_scale_quant}")
+        if min_layer_size is not None:
+            qopts.append(f"min_elements={min_layer_size}")
         if layer_rules:
             qopts.append(f"rules={layer_rules}")
-        if no_shared_fwht:
+        if no_shared_rotation:
             qopts.append("shared_fwht=0")
-        if no_obq:
+        if no_error_compensation:
             qopts.append("use_obq=0")
-        if no_fwht:
+        if no_rotation:
             qopts.append("use_fwht=0")
         if size_budget is not None:
             bb, br = parse_size_budget(size_budget)
@@ -951,7 +941,7 @@ def build_opt_pipeline(
         if threads and threads > 0:
             qopts.append(f"threads={int(threads)}")
         prefix.append(f"graph-quantize<{';'.join(qopts)}{protect_opt}>")
-    if fp16:
+    if auto_fp16:
         prefix.append(f"graph-mixed-precision<keep_io_f32=1{protect_opt}>")
     return (",".join(prefix) + "," + pipeline) if prefix else pipeline
 
@@ -1178,104 +1168,34 @@ def quantize_model(
             counts["embedding"] += 1
             continue
 
-        # nn.Linear
-        in_f, out_f = int(mod.in_features), int(mod.out_features)
+        # nn.Linear — delegate to unified `_quantize_single_linear`
+        in_f = int(mod.in_features)
         if in_f < min_in_features:
             counts["skipped"] += 1
             continue
-        w = mod.weight.detach().to(device=dev, dtype=torch.float32)
         cov = grams.get(path) if grams else None
-
-        if is_int_q:
-            bits = 8 if mode in ("8bit", "w8") else 4
-            gs = 128 if mode == "w4_g128" else int(group_size)
-            gs = gs if (in_f % gs == 0 and in_f >= gs) else in_f
-            spec_q = QuantSpec(bits=bits, group_size=gs, symmetric=True, scale_bits=16, mse_scale_search=True)
-            if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
-                cov_d = cov.to(device=dev, dtype=torch.float32)
-                L = cholesky_from_gram(cov_d, damping_alpha=1e-2)
-                res_q = reverse_cholesky_obq(w, L, spec_q, gram_raw=cov_d, scale_refit_sweeps=2)
-            else:
-                res_q = quantize_groupwise_rtn(w, spec_q)
-            q_mod = QuantizedLinear(
-                in_f,
-                out_f,
-                spec_q,
-                q_int=res_q.q_int,
-                scales=res_q.scales,
-                zeros=res_q.zeros,
-                bias=mod.bias,
-            ).to(dev)
-            set_module_by_path(model, path, q_mod)
-        elif mode in _CANON_TRELLIS_MODE:
-            from kiri.trellis_vq import TrellisVQLinear, make_trellis_spec
-
-            t_mode = mode
-            fbs = int(fwht_block_size)
-            while fbs >= 8 and (in_f % fbs != 0):
-                fbs //= 2
-            use_fwht = (fbs >= 8) and (in_f % fbs == 0)
-            spec_t = make_trellis_spec(
-                t_mode,
-                L=int(trellis_L),
-                codebook_mode=str(trellis_codebook),
-                group_size=int(group_size),
-                scale_quant=str(scale_quant),
-                use_fwht=use_fwht,
-                fwht_block_size=fbs if use_fwht else 0,
-                tile_n=int(trellis_tile_n),
-                act_order=True,
-                sparse_outlier_frac=float(sparse_outlier_frac),
-            )
-            if int(lrq_rank) > 0:
-                from kiri.lrq import fit_lrq_linear
-
-                if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
-                    cov_d = cov.to(device="cpu", dtype=torch.float64)
-                    L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
-                else:
-                    cov_d = torch.eye(in_f, dtype=torch.float64)
-                    L_t = cov_d
-                t_mod, _, _ = fit_lrq_linear(
-                    mod.weight.detach().to(device="cpu", dtype=torch.float64),
-                    cov_d,
-                    L_t,
-                    None,
-                    spec_t,
-                    int(lrq_rank),
-                    lrq_bits=int(lrq_bits),
-                    bias=mod.bias,
-                    group_size=int(group_size),
-                    scale_refit_sweeps=2,
-                )
-                set_module_by_path(model, path, t_mod.to(dev))
-            elif cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
-                cov_d = cov.to(device="cpu", dtype=torch.float64)
-                L_t = cholesky_from_gram(cov_d, damping_alpha=1e-2)
-                t_mod, _ = TrellisVQLinear.from_linear(
-                    mod, spec_t, L_gram=L_t, gram_raw=cov_d, scale_refit_sweeps=2, rtn_guard=False
-                )
-                set_module_by_path(model, path, t_mod)
-            else:
-                t_mod, _ = TrellisVQLinear.from_linear(mod, spec_t, scale_refit_sweeps=2, rtn_guard=False)
-                set_module_by_path(model, path, t_mod)
-        else:
-            spec = _make_e8_spec(
-                mode,
-                group_size=group_size,
-                fwht_block_size=fwht_block_size,
-                scale_quant=scale_quant,
-                ecvq_lambda=ecvq_lambda,
-                in_features=in_f,
-                salt_str=path,
-            )
-            if cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all():
-                cov_d = cov.to(device=dev, dtype=torch.float32)
-                L = cholesky_from_gram(cov_d, damping_alpha=1e-2)
-                res = encode_seed_vq_block_obq(w, spec, L_gram=L, gram_raw=cov_d, scale_refit_sweeps=2)
-            else:
-                res = encode_seed_vq_block_obq(w, spec, scale_refit_sweeps=2)
-            set_module_by_path(model, path, SeedVQLinear.from_encode_result(res, in_f, out_f, spec, bias=mod.bias).to(dev))
+        has_gram = cov is not None and cov.shape[0] == in_f and torch.isfinite(cov).all()
+        L_gram = cholesky_from_gram(cov.to(device="cpu", dtype=torch.float64), damping_alpha=1e-2) if has_gram else None
+        q_mod = _quantize_single_linear(
+            mod,
+            path,
+            mode,
+            mod.weight.detach(),
+            L_gram,
+            cov if has_gram else None,
+            group_size=group_size,
+            fwht_block_size=fwht_block_size,
+            scale_quant=scale_quant,
+            ecvq_lambda=ecvq_lambda,
+            trellis_L=trellis_L,
+            trellis_codebook=trellis_codebook,
+            trellis_tile_n=trellis_tile_n,
+            sparse_outlier_frac=sparse_outlier_frac,
+            dev=dev,
+            lrq_rank=lrq_rank,
+            lrq_bits=lrq_bits,
+        )
+        set_module_by_path(model, path, q_mod)
         counts["linear"] += 1
 
     return counts
@@ -1405,11 +1325,12 @@ def _quantize_single_linear(
         t_mod, _ = TrellisVQLinear.from_linear(
             mod,
             spec_t,
-            weight_override=w_target,
-            L_gram=L_gram.to(device="cpu", dtype=torch.float64) if L_gram is not None else None,
-            gram_raw=gram_raw.to(device="cpu", dtype=torch.float64) if gram_raw is not None else None,
+            weight_override=w_target.to(device=dev),
+            L_gram=L_gram.to(device=dev, dtype=torch.float64) if L_gram is not None else None,
+            gram_raw=gram_raw.to(device=dev, dtype=torch.float64) if gram_raw is not None else None,
             scale_refit_sweeps=2,
             rtn_guard=False,
+            compute_weight_hat=False,
         )
         return t_mod
     spec = _make_e8_spec(
@@ -1752,22 +1673,33 @@ def polish_model(
     steps: int = 200,
     lr: float = 3e-4,
     scale_lr_mult: float = 4.0,
+    lrq_lr_mult: float = 0.25,
     grad_accum: int = 4,
     eval_every: int = 40,
     max_trainable_param_elems: int = 120_000,
+    lrq_learn_weights: bool = False,
     tag: str = "polish",
 ) -> Tuple[float, float]:
-    """Validation-guarded Frozen-Code + LSQ scale + CrossResidual `alpha` + tiny-param polish.
+    """Validation-guarded Frozen-Code + LSQ scale + CrossResidual `alpha` + loop `beta` + tiny-param polish.
 
     Guaranteed monotonic: restores the exact best validation snapshot (never worse than init).
-    Supports `QuantizedLinear`, `SeedVQLinear`, and `TrellisVQLinear`.
+    Supports `QuantizedLinear`, `SeedVQLinear`, `TrellisVQLinear`, `SharedLoopBlock`,
+    `SharedLoopSubBlock`, `DiagonalAdaptedLoopLinear`, and `QuantizedLowRankLinear`
+    (set `lrq_learn_weights=True` to jointly QAT-STE polish low-rank `(U, V)` factors at
+    `lr * lrq_lr_mult` and repack them into INT4/INT8).
     """
     if steps <= 0:
         return 0.0, 0.0
 
     for p in module.parameters():
         p.requires_grad_(False)
-    enable_qat_ste(module, learn_scales=True, init_from_comp=True, learn_weights=False, lrq_learn_weights=True)
+    enable_qat_ste(
+        module,
+        learn_scales=True,
+        init_from_comp=True,
+        learn_weights=False,
+        lrq_learn_weights=lrq_learn_weights,
+    )
 
     param_groups: List[Dict[str, Any]] = []
     trainable: List[nn.Parameter] = []
@@ -1788,8 +1720,8 @@ def polish_model(
                     seen.add(id(a))
             continue
 
-        if isinstance(m, (SeedVQLinear, QuantizedLinear)) or _is_trellis_linear(m):
-            scale_attr = "_polish_scales" if (isinstance(m, SeedVQLinear) or _is_trellis_linear(m)) else "_qat_scales"
+        if isinstance(m, (SeedVQLinear, SeedVQConv1d, QuantizedLinear, QuantizedConv1d)) or _is_trellis_linear(m):
+            scale_attr = "_polish_scales" if (isinstance(m, (SeedVQLinear, SeedVQConv1d)) or _is_trellis_linear(m)) else "_qat_scales"
             sc = getattr(m, scale_attr, None)
             if isinstance(sc, nn.Parameter) and id(sc) not in seen:
                 sc.requires_grad_(True)
@@ -1797,11 +1729,46 @@ def polish_model(
                 param_groups.append({"params": [sc], "lr": lr * scale_lr_mult * med})
                 trainable.append(sc)
                 seen.add(id(sc))
+            # Respect `lrq_learn_weights=True` enabled by `enable_qat_ste` on LRQ low-rank factors
+            qw = getattr(m, "_qat_w", None)
+            if isinstance(qw, nn.Parameter) and qw.requires_grad and id(qw) not in seen:
+                param_groups.append({"params": [qw], "lr": lr * lrq_lr_mult})
+                trainable.append(qw)
+                seen.add(id(qw))
             if getattr(m, "bias", None) is not None and isinstance(m.bias, nn.Parameter) and id(m.bias) not in seen:
                 m.bias.requires_grad_(True)
                 param_groups.append({"params": [m.bias], "lr": lr})
                 trainable.append(m.bias)
                 seen.add(id(m.bias))
+        elif cls_name == "QuantizedLowRankLinear":
+            attrs = (
+                (("_qat_u", lrq_lr_mult), ("_qat_v", lrq_lr_mult), ("alpha", 2.0), ("extra_alphas", 2.0), ("bias", 1.0))
+                if lrq_learn_weights
+                else (("u_scale", scale_lr_mult), ("v_scale", scale_lr_mult), ("alpha", 2.0), ("extra_alphas", 2.0), ("bias", 1.0))
+            )
+            for attr, mult in attrs:
+                p = getattr(m, attr, None)
+                if isinstance(p, nn.Parameter) and id(p) not in seen:
+                    p.requires_grad_(True)
+                    param_groups.append({"params": [p], "lr": lr * mult})
+                    trainable.append(p)
+                    seen.add(id(p))
+        elif cls_name == "DiagonalAdaptedLoopLinear":
+            for attr, mult in (("s_in", 2.0), ("s_out", 2.0), ("extra_alphas", 2.0), ("bias", 1.0)):
+                p = getattr(m, attr, None)
+                if isinstance(p, nn.Parameter) and id(p) not in seen:
+                    p.requires_grad_(True)
+                    param_groups.append({"params": [p], "lr": lr * mult})
+                    trainable.append(p)
+                    seen.add(id(p))
+        elif cls_name in ("SharedLoopBlock", "SharedLoopSubBlock"):
+            for attr in ("beta_attn", "beta_mlp", "beta"):
+                p = getattr(m, attr, None)
+                if isinstance(p, nn.Parameter) and id(p) not in seen:
+                    p.requires_grad_(True)
+                    param_groups.append({"params": [p], "lr": lr * 2.0})
+                    trainable.append(p)
+                    seen.add(id(p))
         else:
             for _pn, p in m.named_parameters(recurse=False):
                 if id(p) in seen or not p.is_floating_point():
@@ -2136,7 +2103,7 @@ def physical_size_breakdown(model: nn.Module) -> Dict[str, float]:
 
 @dataclass
 class GraphFn:
-    """Declarative specification for one function inside a Graph IR v2 bundle."""
+    """Declarative specification for one function inside a Graph IR bundle."""
 
     name: str
     module: nn.Module
@@ -2164,9 +2131,6 @@ class GraphFn:
         if self.state_pairs:
             spec["state_pairs"] = dict(self.state_pairs)
         return spec
-
-
-GraphFunction = GraphFn
 
 
 class Recipe:
@@ -2378,6 +2342,112 @@ class Recipe:
         self.history.append({"step": "cross_residual", "delta_mode": delta_mode, "counts": counts})
         return self
 
+    def fold_loops(
+        self,
+        blocks_attr: str,
+        *,
+        calibrate: Callable[[nn.Module], Any],
+        budget_bytes: Optional[int] = None,
+        budget_bpw: Optional[float] = None,
+        budget_like_mode: Optional[str] = None,
+        block_indices: Optional[Sequence[int]] = None,
+        fisher_fn: Optional[Callable[[nn.Module], Iterable[Any]]] = None,
+        fisher_mode: str = "kl_gn",
+        fisher_probes: int = 4,
+        full_rank_only: bool = True,
+        allow_subblock_loops: bool = True,
+        max_cluster_size: int = 2,
+        allow_non_adjacent: bool = False,
+        max_anchor_distance: int = 4,
+        multi_base: bool = True,
+        data_driven_align: bool = True,
+        quantized_base_rd: bool = True,
+        vector_beta: bool = True,
+        joint_centroid: bool = True,
+        centroid_max_follower_weight: float = 1.5,
+        candidates: Optional[Sequence[str]] = None,
+        mode_by_layer: Optional[Mapping[int, str]] = None,
+        loop_anchors: Optional[Mapping[int, int]] = None,
+        subblock_anchors: Optional[Mapping[int, Tuple[str, int]]] = None,
+        secondary_anchors: Optional[Mapping[int, int]] = None,
+        align_gauge: bool = True,
+        damp_rel: float = 0.01,
+        intra_block: bool = True,
+        group_size: int = 64,
+        scale_quant: str = "uint8_row",
+        trellis_L: int = 12,
+        trellis_codebook: str = "ih4",
+        trellis_tile_n: int = 256,
+        scale_refit_sweeps: int = 2,
+        min_in_features: int = 16,
+    ) -> "Recipe":
+        """Automatically detect isomorphic full-block and sub-block (e.g. `.mlp`) repetitions,
+        align internal symmetries losslessly, solve Fisher-guided hybrid RD allocation, and
+        apply lockstep sequential asymmetric OBQ over `blocks_attr`.
+        """
+        report = fold_blocks_hybrid(
+            self.model,
+            blocks_attr,
+            calibrate,
+            budget_bytes=budget_bytes,
+            budget_bpw=budget_bpw,
+            budget_like_mode=budget_like_mode,
+            block_indices=block_indices,
+            fisher_fn=fisher_fn,
+            fisher_mode=fisher_mode,
+            fisher_probes=fisher_probes,
+            full_rank_only=full_rank_only,
+            allow_subblock_loops=allow_subblock_loops,
+            max_cluster_size=max_cluster_size,
+            allow_non_adjacent=allow_non_adjacent,
+            max_anchor_distance=max_anchor_distance,
+            multi_base=multi_base,
+            data_driven_align=data_driven_align,
+            quantized_base_rd=quantized_base_rd,
+            vector_beta=vector_beta,
+            joint_centroid=joint_centroid,
+            centroid_max_follower_weight=centroid_max_follower_weight,
+            candidates=candidates,
+            mode_by_layer=mode_by_layer,
+            loop_anchors=loop_anchors,
+            subblock_anchors=subblock_anchors,
+            secondary_anchors=secondary_anchors,
+            align_gauge=align_gauge,
+            damp_rel=damp_rel,
+            intra_block=intra_block,
+            group_size=group_size,
+            scale_quant=scale_quant,
+            trellis_L=trellis_L,
+            trellis_codebook=trellis_codebook,
+            trellis_tile_n=trellis_tile_n,
+            scale_refit_sweeps=scale_refit_sweeps,
+            min_in_features=min_in_features,
+        )
+        self.history.append(
+            {
+                "step": "fold_loops",
+                "blocks_attr": blocks_attr,
+                "full_rank_only": full_rank_only,
+                "allow_subblock_loops": allow_subblock_loops,
+                "max_cluster_size": max_cluster_size,
+                "allow_non_adjacent": allow_non_adjacent,
+                "multi_base": multi_base,
+                "data_driven_align": data_driven_align,
+                "quantized_base_rd": quantized_base_rd,
+                "vector_beta": vector_beta,
+                "joint_centroid": joint_centroid,
+                "joint_centroid_bases": list(report.joint_centroid_bases),
+                "total_bytes": report.total_bytes,
+                "budget_bytes": report.budget_bytes,
+                "avg_bpw": report.avg_bpw,
+                "mode_histogram": dict(report.mode_histogram),
+                "loop_anchors": dict(report.loop_anchors),
+                "subblock_anchors": {k: list(v) for k, v in report.subblock_anchors.items()},
+                "secondary_anchors": dict(report.secondary_anchors),
+            }
+        )
+        return self
+
     def polish(
         self,
         loss_fn: Callable[[int], torch.Tensor],
@@ -2387,6 +2457,8 @@ class Recipe:
         steps: int = 200,
         lr: float = 3e-4,
         scale_lr_mult: float = 4.0,
+        lrq_lr_mult: float = 0.25,
+        lrq_learn_weights: bool = False,
         grad_accum: int = 4,
         eval_every: int = 40,
         tag: str = "polish",
@@ -2398,6 +2470,8 @@ class Recipe:
             steps=steps,
             lr=lr,
             scale_lr_mult=scale_lr_mult,
+            lrq_lr_mult=lrq_lr_mult,
+            lrq_learn_weights=lrq_learn_weights,
             grad_accum=grad_accum,
             eval_every=eval_every,
             tag=tag,
@@ -2497,16 +2571,8 @@ class ModelAdapter:
     def functions(self, model: Any, **kwargs: Any) -> Sequence[GraphFn]:
         raise NotImplementedError(f"{self.__class__.__name__} must implement either functions() or export()")
 
-    def optimizer(self) -> Any:
-        """Optionally return a `kiri.optimizer.Optimizer` for PyTorch optimization / polish."""
-        return None
-
     def list_profiles(self) -> List[str]:
-        names = set(self.profiles.keys())
-        opt = self.optimizer()
-        if opt is not None and hasattr(opt, "profiles"):
-            names.update(opt.profiles.keys())
-        return sorted(names)
+        return sorted(self.profiles.keys())
 
     def optimize(
         self,
@@ -2519,25 +2585,9 @@ class ModelAdapter:
         overrides: Optional[Sequence[str]] = None,
         **kwargs: Any,
     ) -> Any:
-        """Run optional PyTorch optimization (and Frozen-Code Polish when `polish=True`)."""
-        opt = self.optimizer()
-        if opt is None:
-            return model
-        prof_name = profile or getattr(opt, "default_profile", None)
-        if not prof_name or prof_name not in opt.profiles:
-            return model
-        eff_overrides: List[str] = list(overrides or [])
-        if not polish and not any(o.startswith(("frozen_code_polish.", "polish.")) for o in eff_overrides):
-            eff_overrides.append("frozen_code_polish.steps=0")
-        eff_dev = None if device == "auto" else device
-        res = opt.optimize(
-            prof_name,
-            overrides=eff_overrides,
-            device=eff_dev,
-            out_dir=Path(out_dir) if out_dir is not None else None,
-            run_eval=False,
-        )
-        return res.model
+        """Optional PyTorch-side optimization hook (override in subclasses using `kiri.Recipe`)."""
+        _ = profile, polish, device, out_dir, overrides, kwargs
+        return model
 
     def evaluate(self, model: Any, **kwargs: Any) -> Dict[str, Any]:
         """Optional task-level evaluation hook (CER / MCD / perplexity / etc.)."""
@@ -2625,32 +2675,36 @@ class ModelAdapter:
         goal: str = "speed",
         batch_size: int = 1,
         precision: Optional[str] = None,
-        embed_precision: Optional[str] = None,
-        fp16: bool = False,
-        fuse_siblings: bool = False,
+        embedding_precision: Optional[str] = None,
+        auto_fp16: bool = False,
+        merge_parallel_linears: bool = False,
         size_budget: Optional[Union[str, float, int]] = None,
         latency_budget: Optional[Union[str, float, int]] = None,
         entropy_weight: Optional[float] = None,
-        quant_effort: str = "balanced",
-        min_quant_params: Optional[int] = None,
-        scale_quant: Optional[str] = None,
-        residual_rank: Optional[int] = None,
+        effort: str = "balanced",
+        min_layer_size: Optional[int] = None,
+        scale_format: Optional[str] = None,
+        low_rank_residual: Optional[int] = None,
         layer_rules: Optional[str] = None,
-        embed_rules: Optional[str] = None,
+        embedding_rules: Optional[str] = None,
         protect: Optional[str] = None,
         group_size: Optional[int] = None,
-        no_shared_fwht: bool = False,
-        no_obq: bool = False,
-        no_fwht: bool = False,
-        skip_blocks: Optional[float] = None,
-        keep_blocks: Optional[float] = None,
-        prune_width: Optional[float] = None,
-        optimize_conv: bool = False,
-        prune_conv: Optional[float] = None,
-        no_const_fold: bool = False,
+        no_shared_rotation: bool = False,
+        no_error_compensation: bool = False,
+        no_rotation: bool = False,
+        fold_loops: bool = False,
+        loop_min_similarity: Optional[float] = None,
+        loop_cluster_size: Optional[int] = None,
+        loop_max_distance: Optional[int] = None,
+        drop_redundant_blocks: Optional[float] = None,
+        keep_block_ratio: Optional[float] = None,
+        keep_mlp_width: Optional[float] = None,
+        conv1x1_to_linear: bool = False,
+        keep_conv_channels: Optional[float] = None,
+        no_constant_folding: bool = False,
         threads: int = 0,
-        calib_path: Optional[Union[str, Path]] = None,
-        collect_calib: bool = False,
+        calibration_data: Optional[Union[str, Path]] = None,
+        collect_calibration: bool = False,
         verify: bool = False,
         bench: bool = False,
         verify_each: bool = False,
@@ -2677,16 +2731,15 @@ class ModelAdapter:
             raise ValueError(f"Recipe {self.name!r} requires --ckpt <path> (no default_ckpt defined)")
 
         has_custom_opt = type(self).optimize is not ModelAdapter.optimize
-        opt_obj = self.optimizer()
-        opt_profiles = set(getattr(opt_obj, "profiles", {}).keys()) if opt_obj is not None else set()
         want_pytorch_opt = bool(polish) or bool(overrides) or (
-            profile is not None and (profile in opt_profiles or (has_custom_opt and profile not in self.profiles))
+            profile is not None and has_custom_opt and profile in self.profiles
         )
 
-        # Avoid loading an unoptimized teacher twice when `self.optimizer()` manages its own loader
-        if want_pytorch_opt and not has_custom_opt and opt_obj is not None and isinstance(eff_ckpt, (str, Path)):
+        model = self.load(eff_ckpt, **lk) if isinstance(eff_ckpt, (str, Path)) else eff_ckpt
+        pytorch_optimized = False
+        if want_pytorch_opt:
             model = self.optimize(
-                None,
+                model,
                 profile=profile,
                 polish=polish,
                 device=opt_device,
@@ -2695,20 +2748,6 @@ class ModelAdapter:
                 **ok,
             )
             pytorch_optimized = True
-        else:
-            model = self.load(eff_ckpt, **lk) if isinstance(eff_ckpt, (str, Path)) else eff_ckpt
-            pytorch_optimized = False
-            if want_pytorch_opt:
-                model = self.optimize(
-                    model,
-                    profile=profile,
-                    polish=polish,
-                    device=opt_device,
-                    out_dir=out_path,
-                    overrides=overrides,
-                    **ok,
-                )
-                pytorch_optimized = True
 
         eval_report: Optional[Dict[str, Any]] = None
         if run_eval:
@@ -2717,8 +2756,8 @@ class ModelAdapter:
         exp_summary = self.export(model, out_path, activation_dtype=activation_dtype, **ek)
         raw_weight_bytes = (out_path / "model.safetensors").stat().st_size
 
-        eff_calib = Path(calib_path) if calib_path else None
-        if eff_calib is None and collect_calib:
+        eff_calib = Path(calibration_data) if calibration_data else None
+        if eff_calib is None and collect_calibration:
             batches = self.calib_batches(model, **ek)
             if batches:
                 eff_calib = out_path / "pgo.safetensors"
@@ -2728,18 +2767,22 @@ class ModelAdapter:
         explicit_c_opt = any([
             passes is not None,
             precision is not None,
-            embed_precision is not None,
-            bool(fp16),
-            bool(fuse_siblings),
+            embedding_precision is not None,
+            bool(auto_fp16),
+            bool(merge_parallel_linears),
+            bool(fold_loops),
+            loop_min_similarity is not None,
+            loop_cluster_size is not None,
+            loop_max_distance is not None,
             size_budget is not None,
             latency_budget is not None,
             layer_rules is not None,
-            embed_rules is not None,
-            prune_width is not None,
-            bool(optimize_conv),
-            prune_conv is not None,
-            skip_blocks is not None,
-            keep_blocks is not None,
+            embedding_rules is not None,
+            keep_mlp_width is not None,
+            bool(conv1x1_to_linear),
+            keep_conv_channels is not None,
+            drop_redundant_blocks is not None,
+            keep_block_ratio is not None,
         ])
         prof_opts = {} if (pytorch_optimized and not explicit_c_opt) else self.default_opt_kwargs(profile)
         skip_c_opt = (opt_level.lower() == "none") and not explicit_c_opt and not prof_opts
@@ -2754,30 +2797,34 @@ class ModelAdapter:
                 eff_pipeline = build_opt_pipeline(
                     opt_level=base_opt_level,
                     precision=precision if precision is not None else prof_opts.get("precision"),
-                    embed_precision=embed_precision if embed_precision is not None else prof_opts.get("embed_precision"),
-                    fp16=bool(fp16 or prof_opts.get("fp16", False)),
-                    residual_rank=residual_rank if residual_rank is not None else prof_opts.get("residual_rank"),
+                    embedding_precision=embedding_precision if embedding_precision is not None else prof_opts.get("embedding_precision", prof_opts.get("embed_precision")),
+                    auto_fp16=bool(auto_fp16 or prof_opts.get("auto_fp16", prof_opts.get("fp16", False))),
+                    low_rank_residual=low_rank_residual if low_rank_residual is not None else prof_opts.get("low_rank_residual", prof_opts.get("residual_rank")),
                     entropy_weight=entropy_weight if entropy_weight is not None else prof_opts.get("entropy_weight"),
-                    quant_effort=quant_effort if quant_effort != "balanced" else prof_opts.get("quant_effort", "balanced"),
-                    min_quant_params=min_quant_params if min_quant_params is not None else prof_opts.get("min_quant_params"),
-                    scale_quant=scale_quant if scale_quant is not None else prof_opts.get("scale_quant"),
+                    effort=effort if effort != "balanced" else prof_opts.get("effort", prof_opts.get("quant_effort", "balanced")),
+                    min_layer_size=min_layer_size if min_layer_size is not None else prof_opts.get("min_layer_size", prof_opts.get("min_quant_params")),
+                    scale_format=scale_format if scale_format is not None else prof_opts.get("scale_format", prof_opts.get("scale_quant")),
                     layer_rules=layer_rules if layer_rules is not None else prof_opts.get("layer_rules"),
-                    embed_rules=embed_rules if embed_rules is not None else prof_opts.get("embed_rules"),
+                    embedding_rules=embedding_rules if embedding_rules is not None else prof_opts.get("embedding_rules", prof_opts.get("embed_rules")),
                     protect=protect if protect is not None else prof_opts.get("protect"),
                     group_size=group_size if group_size is not None else prof_opts.get("group_size"),
                     size_budget=size_budget if size_budget is not None else prof_opts.get("size_budget"),
                     latency_budget=latency_budget if latency_budget is not None else prof_opts.get("latency_budget"),
-                    no_shared_fwht=no_shared_fwht,
-                    no_obq=no_obq,
-                    no_fwht=no_fwht,
-                    has_calib=(eff_calib is not None),
-                    no_const_fold=no_const_fold,
-                    prune_width=prune_width,
-                    fuse_siblings=bool(fuse_siblings or prof_opts.get("fuse_siblings", False)),
-                    optimize_conv=optimize_conv,
-                    prune_conv=prune_conv,
-                    skip_blocks=skip_blocks,
-                    keep_blocks=keep_blocks,
+                    no_shared_rotation=no_shared_rotation,
+                    no_error_compensation=no_error_compensation,
+                    no_rotation=no_rotation,
+                    has_calibration_data=(eff_calib is not None),
+                    no_constant_folding=no_constant_folding,
+                    fold_loops=bool(fold_loops or prof_opts.get("fold_loops", False)),
+                    loop_min_similarity=loop_min_similarity if loop_min_similarity is not None else prof_opts.get("loop_min_similarity"),
+                    loop_cluster_size=loop_cluster_size if loop_cluster_size is not None else prof_opts.get("loop_cluster_size"),
+                    loop_max_distance=loop_max_distance if loop_max_distance is not None else prof_opts.get("loop_max_distance"),
+                    keep_mlp_width=keep_mlp_width,
+                    merge_parallel_linears=bool(merge_parallel_linears or prof_opts.get("merge_parallel_linears", prof_opts.get("fuse_siblings", False))),
+                    conv1x1_to_linear=conv1x1_to_linear,
+                    keep_conv_channels=keep_conv_channels,
+                    drop_redundant_blocks=drop_redundant_blocks,
+                    keep_block_ratio=keep_block_ratio,
                     threads=threads,
                 )
 
@@ -2938,40 +2985,6 @@ def get_adapter(ref: Union[str, Path, ModelAdapter]) -> ModelAdapter:
     )
 
 
-class _OptimizerAdapter(ModelAdapter):
-    """Wraps a standalone `kiri.optimizer.Optimizer` script as a `ModelAdapter`."""
-
-    default_ckpt = "<optimizer>"
-
-    def __init__(self, opt: Any) -> None:
-        self._opt = opt
-        self.name = str(getattr(opt, "name", "optimizer"))
-        self.description = f"Optimizer script ({self.name})"
-        self.default_function = str((getattr(opt, "bundle_bench_kwargs", None) or {}).get("function", "main"))
-
-    def optimizer(self) -> Any:
-        return self._opt
-
-    def load(self, ckpt: Union[str, Path], **kwargs: Any) -> Any:
-        _ = ckpt, kwargs
-        return self._opt.model(torch.device("cpu"))
-
-    def export(self, model: Any, out_dir: Union[str, Path], *, activation_dtype: str = "f32", **kwargs: Any) -> Dict[str, Any]:
-        fn = getattr(self._opt, "export_bundle", None)
-        if fn is None:
-            raise ValueError(f"Optimizer {self.name!r} does not define `export_bundle`")
-        return fn(model, Path(out_dir), activation_dtype=activation_dtype, **kwargs)
-
-    def verify(self, model: Any, bundle_dir: Union[str, Path], *, device: str = "auto", **kwargs: Any) -> Dict[str, Any]:
-        fn = getattr(self._opt, "verify_bundle", None)
-        if fn is None:
-            return {}
-        return fn(model, Path(bundle_dir), device=device)
-
-    def bench_kwargs(self) -> Dict[str, Any]:
-        return dict(getattr(self._opt, "bundle_bench_kwargs", None) or {})
-
-
 def load_adapter_from_file(py_path: Union[str, Path], *, selector: Optional[str] = None) -> ModelAdapter:
     path = Path(py_path).expanduser().resolve()
     spec = importlib.util.spec_from_file_location(f"kiri_user_adapter_{path.stem}", str(path))
@@ -3001,25 +3014,7 @@ def load_adapter_from_file(py_path: Union[str, Path], *, selector: Optional[str]
     for obj in vars(mod).values():
         if isinstance(obj, type) and issubclass(obj, ModelAdapter) and obj is not ModelAdapter:
             return obj()
-    # Fallback: wrap a standalone `kiri.optimizer.Optimizer` instance
-    try:
-        from kiri.optimizer import Optimizer
-
-        for attr in ("opt", "optimizer", "OPTIMIZER"):
-            cand = getattr(mod, attr, None)
-            if isinstance(cand, Optimizer):
-                return _OptimizerAdapter(cand)
-        for obj in vars(mod).values():
-            if isinstance(obj, Optimizer):
-                return _OptimizerAdapter(obj)
-        factory = getattr(mod, "create_optimizer", None) or getattr(mod, "kiri_optimize", None)
-        if callable(factory):
-            cand = factory()
-            if isinstance(cand, Optimizer):
-                return _OptimizerAdapter(cand)
-    except Exception:
-        pass
-    raise ValueError(f"No `ModelAdapter` or `Optimizer` found in {path}")
+    raise ValueError(f"No `ModelAdapter` found in {path}")
 
 
 def build_model(adapter_ref: Union[str, Path, ModelAdapter], ckpt_or_model: Any, out_dir: Union[str, Path], **kwargs: Any) -> Dict[str, Any]:

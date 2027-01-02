@@ -163,6 +163,32 @@ def _load_optimizer_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.C
         fn.argtypes = argtypes
         fn.restype = restype
 
+    # Optional C++23 loop-alignment symbols (present in libkiri_optimizer >= v0.8)
+    optional_sigs = (
+        (
+            "kiri_opt_hungarian_max_assign_f64",
+            [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p],
+            ctypes.c_int,
+        ),
+        (
+            "kiri_opt_align_gated_mlp_f32",
+            [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_float, ctypes.c_float,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+            ],
+            ctypes.c_int,
+        ),
+    )
+    for fn_name, argtypes, restype in optional_sigs:
+        fn = getattr(lib, fn_name, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
+
     _BOUND_LIBS[key] = lib
     return lib
 
@@ -664,6 +690,24 @@ class KiriOptimizer:
         )
 
 
+def resolve_auto_target(runtime_device: str = "auto") -> str:
+    """Resolve a C++23 optimizer target alias from `runtime_device` / available runtime backends."""
+    dev = str(runtime_device or "auto").lower().strip()
+    if dev in ("cuda", "metal", "cpu", "webgpu", "wasm"):
+        return dev
+    try:
+        from kiri_runtime import Session
+
+        avail = set(Session.available_backends())
+        if "cuda" in avail:
+            return "cuda"
+        if "metal" in avail:
+            return "metal"
+    except Exception:
+        pass
+    return "cpu"
+
+
 def optimize_graph(
     graph_json: Union[str, bytes, Dict[str, Any]],
     weights_bytes: Optional[bytes] = None,
@@ -689,7 +733,11 @@ def solve_rd(
     budget_cost: float = 0.0,
     max_distortion: float = -1.0,
     refine_local: bool = True,
+    enable_swap_repair: bool = True,
+    max_swap_iters: int = 200,
     max_bisect_iters: int = 80,
+    exact_int_cost: bool = False,
+    strict_zero_budget: bool = False,
     _lib: Optional[ctypes.CDLL] = None,
 ) -> Dict[str, Any]:
     lib = _lib or _load_optimizer_lib()
@@ -698,7 +746,11 @@ def solve_rd(
         "budget_cost": float(budget_cost),
         "max_distortion": float(max_distortion),
         "refine_local": bool(refine_local),
+        "enable_swap_repair": bool(enable_swap_repair),
+        "max_swap_iters": int(max_swap_iters),
         "max_bisect_iters": int(max_bisect_iters),
+        "exact_int_cost": bool(exact_int_cost),
+        "strict_zero_budget": bool(strict_zero_budget),
         "sites": sites,
     }
     sol_p = ctypes.c_void_p()
@@ -711,35 +763,81 @@ def solve_rd(
     return json.loads(_consume_cstr(lib, sol_p) or "{}")
 
 
-def export_optimized_graph(
-    model: Any,
-    example_inputs: Any,
-    out_dir: Union[str, Path],
-    *,
-    opt_level: Optional[str] = "O3",
-    opt_passes: Optional[str] = None,
-    opt_target: str = "apple_m4_cpu",
-    opt_batch: int = 1,
-    opt_objective: str = "latency",
-    **export_kwargs: Any,
-) -> Dict[str, Any]:
-    from kiri_runtime import export_kiri_graph
+def hungarian_max_assign_native(score_nxn: Any) -> Optional[Any]:
+    """Call C++23 `kiri_opt_hungarian_max_assign_f64` if native lib is available; else None."""
+    try:
+        import numpy as np
 
-    result = export_kiri_graph(model, example_inputs, out_dir, **export_kwargs)
-    pipeline_str = opt_passes or opt_level
-    if pipeline_str:
-        with KiriOptimizer() as opt:
-            comp_rep = opt.optimize_files(
-                result["graph_path"], result["weights_path"], Path(out_dir),
-                pipeline=pipeline_str, target=opt_target,
-                batch_tokens=opt_batch, objective=opt_objective, verify_each=True,
-            )
-        result["compiler_report"] = comp_rep
-        result["graph"] = json.loads(Path(result["graph_path"]).read_text(encoding="utf-8"))
-        if "after" in comp_rep:
-            result["num_ops"] = int(comp_rep["after"].get("op_count", result["num_ops"]))
-            result["arena_bytes"] = int(comp_rep["after"].get("arena_bytes", result["arena_bytes"]))
-    return result
+        lib = _load_optimizer_lib()
+        fn = getattr(lib, "kiri_opt_hungarian_max_assign_f64", None)
+        if fn is None:
+            return None
+        arr = np.ascontiguousarray(score_nxn, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] == 0:
+            return None
+        n = int(arr.shape[0])
+        out_perm = np.empty(n, dtype=np.int32)
+        rc = fn(ctypes.c_void_p(arr.ctypes.data), n, ctypes.c_void_p(out_perm.ctypes.data))
+        return out_perm if rc == 0 else None
+    except Exception:
+        return None
+
+
+def align_gated_mlp_native(
+    w_act_base: Any,
+    w_gate_base: Any,
+    wo_base: Any,
+    w_act_tgt: Any,
+    w_gate_tgt: Any,
+    wo_tgt: Any,
+    *,
+    allow_signed_scale: bool = True,
+    scale_min: float = 0.1,
+    scale_max: float = 10.0,
+) -> Optional[Tuple[Any, Any, Any, float, float]]:
+    """Call C++23 `kiri_opt_align_gated_mlp_f32` if native lib is available; else None."""
+    try:
+        import numpy as np
+
+        lib = _load_optimizer_lib()
+        fn = getattr(lib, "kiri_opt_align_gated_mlp_f32", None)
+        if fn is None:
+            return None
+        wa_b = np.ascontiguousarray(w_act_base, dtype=np.float32)
+        wg_b = np.ascontiguousarray(w_gate_base, dtype=np.float32)
+        wo_b = np.ascontiguousarray(wo_base, dtype=np.float32)
+        wa_t = np.ascontiguousarray(w_act_tgt, dtype=np.float32)
+        wg_t = np.ascontiguousarray(w_gate_tgt, dtype=np.float32)
+        wo_t = np.ascontiguousarray(wo_tgt, dtype=np.float32)
+        d_ff, d_model = int(wa_b.shape[0]), int(wa_b.shape[1])
+        out_perm = np.empty(d_ff, dtype=np.int32)
+        out_gg = np.empty(d_ff, dtype=np.float32)
+        out_go = np.empty(d_ff, dtype=np.float32)
+        cos_b = ctypes.c_double(0.0)
+        cos_a = ctypes.c_double(0.0)
+        rc = fn(
+            ctypes.c_void_p(wa_b.ctypes.data),
+            ctypes.c_void_p(wg_b.ctypes.data),
+            ctypes.c_void_p(wo_b.ctypes.data),
+            ctypes.c_void_p(wa_t.ctypes.data),
+            ctypes.c_void_p(wg_t.ctypes.data),
+            ctypes.c_void_p(wo_t.ctypes.data),
+            d_ff,
+            d_model,
+            1 if allow_signed_scale else 0,
+            float(scale_min),
+            float(scale_max),
+            ctypes.c_void_p(out_perm.ctypes.data),
+            ctypes.c_void_p(out_gg.ctypes.data),
+            ctypes.c_void_p(out_go.ctypes.data),
+            ctypes.byref(cos_b),
+            ctypes.byref(cos_a),
+        )
+        if rc != 0:
+            return None
+        return out_perm, out_gg, out_go, float(cos_b.value), float(cos_a.value)
+    except Exception:
+        return None
 
 
 def export_optimized_bundle(
@@ -775,8 +873,10 @@ __all__ = [
     "OptimizeOutput",
     "VerticalOutput",
     "find_native_optimizer_lib",
+    "resolve_auto_target",
     "optimize_graph",
     "solve_rd",
-    "export_optimized_graph",
+    "hungarian_max_assign_native",
+    "align_gated_mlp_native",
     "export_optimized_bundle",
 ]

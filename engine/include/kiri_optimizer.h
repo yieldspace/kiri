@@ -220,6 +220,33 @@ KIRI_OPT_API int kiri_opt_solve_rd_json(
     char** out_err
 );
 
+/* Exact O(n^3) Hungarian maximum linear sum assignment (argmax sum score[i, perm[i]]). */
+KIRI_OPT_API int kiri_opt_hungarian_max_assign_f64(
+    const double* score_nxn,
+    int n,
+    int32_t* out_perm
+);
+
+/* Data-free exact lossless gated MLP (GeGLU/SwiGLU) gauge alignment kernel. */
+KIRI_OPT_API int kiri_opt_align_gated_mlp_f32(
+    const float* w_act_base,
+    const float* w_gate_base,
+    const float* wo_base,
+    const float* w_act_tgt,
+    const float* w_gate_tgt,
+    const float* wo_tgt,
+    int d_ff,
+    int d_model,
+    int allow_signed_scale,
+    float scale_min,
+    float scale_max,
+    int32_t* out_perm,
+    float* out_g_gate,
+    float* out_g_out,
+    double* out_w_cos_before,
+    double* out_w_cos_after
+);
+
 /* Profile-Guided Optimization (PGO) statistics attachment */
 KIRI_OPT_API int kiri_opt_load_pgo_file(
     KiriOptimizer* opt,

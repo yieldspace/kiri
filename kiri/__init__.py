@@ -1,7 +1,7 @@
-"""KIRI v0.7 — C++23 Graph IR Optimizer (`kiri.optimizer`) & Fused Runtime (`kiri.runtime`).
+"""KIRI v0.10 — C++23 Graph IR Optimizer (`kiri.optimizer`) & Fused Runtime (`kiri.runtime`).
 
 Top-level attributes are loaded lazily (PEP 562) so production code doing
-`from kiri.runtime import load` NEVER imports offline optimizer modules.
+`from kiri.runtime import Session` NEVER imports offline optimizer modules.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "SeedVQEmbedding": ("kiri.kit", "SeedVQEmbedding"),
     "ZipfMixedEmbedding": ("kiri.kit", "ZipfMixedEmbedding"),
     "GraphFn": ("kiri.kit", "GraphFn"),
-    "GraphFunction": ("kiri.kit", "GraphFunction"),
     "ModelAdapter": ("kiri.kit", "ModelAdapter"),
     "register_adapter": ("kiri.kit", "register_adapter"),
     "TraceableRMSNorm": ("kiri.kit", "TraceableRMSNorm"),
@@ -38,7 +37,7 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "compute_jacobian_metric": ("kiri.kit", "compute_jacobian_metric"),
     "spectral_band_report": ("kiri.kit", "spectral_band_report"),
     "physical_size_breakdown": ("kiri.kit", "physical_size_breakdown"),
-    # KIRI-Trellis v1 (Output-Axis Bitshift-Trellis)
+    # KIRI-Trellis (Output-Axis Bitshift-Trellis)
     "TrellisVQSpec": ("kiri.trellis_vq", "TrellisVQSpec"),
     "TrellisVQLinear": ("kiri.trellis_vq", "TrellisVQLinear"),
     "make_trellis_spec": ("kiri.trellis_vq", "make_trellis_spec"),
@@ -48,36 +47,34 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "allocate_trellis_rates": ("kiri.rate_alloc", "allocate_trellis_rates"),
     "collect_output_fisher": ("kiri.rate_alloc", "collect_output_fisher"),
     "linear_mode_bytes": ("kiri.rate_alloc", "linear_mode_bytes"),
+    # Inter-Layer Loop Folding (`kiri.loop_fold`)
+    "IsomorphicPair": ("kiri.loop_fold", "IsomorphicPair"),
+    "IsomorphicContainerReport": ("kiri.loop_fold", "IsomorphicContainerReport"),
+    "LoopFoldReport": ("kiri.loop_fold", "LoopFoldReport"),
+    "SharedLoopBlock": ("kiri.loop_fold", "SharedLoopBlock"),
+    "SharedLoopSubBlock": ("kiri.loop_fold", "SharedLoopSubBlock"),
+    "DiagonalAdaptedLoopLinear": ("kiri.loop_fold", "DiagonalAdaptedLoopLinear"),
+    "QuantizedLowRankLinear": ("kiri.loop_fold", "QuantizedLowRankLinear"),
+    "detect_isomorphic_blocks": ("kiri.loop_fold", "detect_isomorphic_blocks"),
+    "align_gated_mlp_weights": ("kiri.loop_fold", "align_gated_mlp_weights"),
+    "align_attention_weights": ("kiri.loop_fold", "align_attention_weights"),
+    "align_block_gauge": ("kiri.loop_fold", "align_block_gauge"),
+    "block_mode_bytes": ("kiri.loop_fold", "block_mode_bytes"),
+    "block_physical_bytes": ("kiri.loop_fold", "block_physical_bytes"),
+    "collect_block_output_fisher": ("kiri.loop_fold", "collect_block_output_fisher"),
+    "compute_joint_centroid_target": ("kiri.loop_fold", "compute_joint_centroid_target"),
+    "select_similarity_anchors": ("kiri.loop_fold", "select_similarity_anchors"),
+    "allocate_hybrid_loop_rates": ("kiri.loop_fold", "allocate_hybrid_loop_rates"),
+    "quantize_blocks_hybrid_asymmetric": ("kiri.loop_fold", "quantize_blocks_hybrid_asymmetric"),
+    "fold_blocks_hybrid": ("kiri.loop_fold", "fold_blocks_hybrid"),
     # C++23 Optimizer & Frontend API
     "KiriOptimizer": ("kiri.optimizer", "KiriOptimizer"),
     "collect_graph_pgo": ("kiri.optimizer", "collect_graph_pgo"),
     "compile_torch_model": ("kiri.optimizer", "compile_torch_model"),
     "optimize_exported_bundle": ("kiri.optimizer", "optimize_exported_bundle"),
-    "profile_to_graph_dsl": ("kiri.optimizer", "profile_to_graph_dsl"),
-    "Optimizer": ("kiri.optimizer", "Optimizer"),
-    "OptimizationResult": ("kiri.optimizer", "OptimizationResult"),
-    "ArtifactSummary": ("kiri.optimizer", "ArtifactSummary"),
-    "Profile": ("kiri.optimizer", "Profile"),
-    "Quant": ("kiri.optimizer", "Quant"),
-    "Rule": ("kiri.optimizer", "Rule"),
-    "SubBlock": ("kiri.optimizer", "SubBlock"),
-    "Depth": ("kiri.optimizer", "Depth"),
-    "Polish": ("kiri.optimizer", "Polish"),
-    "auto_block_size": ("kiri.optimizer", "auto_block_size"),
-    "polish_frozen_codes": ("kiri.optimizer", "polish_frozen_codes"),
-    "run": ("kiri.optimizer", "run"),
-    # Runtime & Checkpoint API
-    "load": ("kiri.runtime", "load"),
-    "load_with_meta": ("kiri.runtime", "load_with_meta"),
-    "save": ("kiri.runtime", "save"),
-    "BaseWeightVault": ("kiri.runtime", "BaseWeightVault"),
-    "CartridgeRuntime": ("kiri.runtime", "CartridgeRuntime"),
-    "save_carved": ("kiri.checkpoint", "save_carved"),
-    "load_carved": ("kiri.checkpoint", "load_carved"),
-    "inspect_checkpoint": ("kiri.checkpoint", "inspect_checkpoint"),
-    "register_sidecar_hook": ("kiri.checkpoint", "register_sidecar_hook"),
-    "save_compressed_state_dict": ("kiri.codec", "save_compressed_state_dict"),
-    "load_compressed_state_dict": ("kiri.codec", "load_compressed_state_dict"),
+    # Runtime & Export API
+    "Session": ("kiri.runtime", "Session"),
+    "export_kiri_bundle": ("kiri.runtime", "export_kiri_bundle"),
     "ExportReport": ("kiri.export", "ExportReport"),
     "export_onnx": ("kiri.export", "export_onnx"),
     "export_coreml": ("kiri.export", "export_coreml"),
@@ -104,7 +101,6 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "LRQConv1d": ("kiri.lrq", "LRQConv1d"),
     # Quant & Seed-VQ
     "QuantSpec": ("kiri.quant", "QuantSpec"),
-    "QuantConfig": ("kiri.quant", "QuantConfig"),
     "OBQResult": ("kiri.quant", "OBQResult"),
     "QuantizedLinear": ("kiri.quant", "QuantizedLinear"),
     "QuantizedConv1d": ("kiri.quant", "QuantizedConv1d"),
@@ -119,11 +115,9 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "fold_prenorm_scale": ("kiri.quant", "fold_prenorm_scale"),
     "quantize_linear_module": ("kiri.quant", "quantize_linear_module"),
     "SeedVQSpec": ("kiri.seed_vq", "SeedVQSpec"),
-    "E8VQSpec": ("kiri.seed_vq", "E8VQSpec"),
     "SEED_VQ_PRESETS": ("kiri.seed_vq", "SEED_VQ_PRESETS"),
     "SeedVQLinear": ("kiri.seed_vq", "SeedVQLinear"),
     "SeedVQConv1d": ("kiri.seed_vq", "SeedVQConv1d"),
-    "E8VQLinear": ("kiri.seed_vq", "E8VQLinear"),
     "VQEncodeResult": ("kiri.seed_vq", "VQEncodeResult"),
     "seed_vq_bytes": ("kiri.seed_vq", "seed_vq_bytes"),
     "encode_seed_vq_block_obq": ("kiri.seed_vq", "encode_seed_vq_block_obq"),
@@ -140,21 +134,20 @@ _LAZY_ATTRS: Dict[str, Tuple[str, str]] = {
     "SiteOptionCurve": ("kiri.allocator", "SiteOptionCurve"),
     "allocate_budget": ("kiri.allocator", "allocate_budget"),
     "allocate_hardware_budget": ("kiri.allocator", "allocate_hardware_budget"),
-    "solve_multi_pass_rd": ("kiri.allocator", "solve_multi_pass_rd"),
     "HardwareProfile": ("kiri.roofline", "HardwareProfile"),
     "HARDWARE_PRESETS": ("kiri.roofline", "HARDWARE_PRESETS"),
     "align_width": ("kiri.roofline", "align_width"),
     "hw_break_even_rank": ("kiri.roofline", "hw_break_even_rank"),
     "linear_roofline_latency_us": ("kiri.roofline", "linear_roofline_latency_us"),
-    "profile_hardware_kernels": ("kiri.roofline", "profile_hardware_kernels"),
     "register_hardware_profile": ("kiri.roofline", "register_hardware_profile"),
     "site_option_cost": ("kiri.roofline", "site_option_cost"),
     # QAT-STE Polish
     "vocab_remapped_kl_loss": ("kiri.polish", "vocab_remapped_kl_loss"),
     "masked_normalized_hidden_mse": ("kiri.polish", "masked_normalized_hidden_mse"),
+    "capture_block_hiddens": ("kiri.polish", "capture_block_hiddens"),
+    "composite_kd_loss": ("kiri.polish", "composite_kd_loss"),
     "enable_qat_ste": ("kiri.polish", "enable_qat_ste"),
     "finalize_qat_ste": ("kiri.polish", "finalize_qat_ste"),
-    "polish_carved_model": ("kiri.polish", "polish_carved_model"),
 }
 
 

@@ -452,23 +452,134 @@ void fwht_rotate_hessian_f64(std::vector<double>& H, int K, const int8_t* signs,
 // =========================================================================
 
 // Computes lower Cholesky L of SPD matrix A (A = L L^T), returns false if not SPD.
+// Cache-blocked BLAS-3 lower Cholesky L of SPD matrix A (A = L L^T), returns false if not SPD.
+// Uses 64x64 panel factorization + `fast_dgemm` Schur complement update (zero LAPACK symbol collisions).
 bool cholesky_lower(const std::vector<double>& A, int n, std::vector<double>& L) {
     L.assign(static_cast<size_t>(n) * n, 0.0);
-    for (int i = 0; i < n; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            double sum = A[static_cast<size_t>(i) * n + j];
-            for (int k = 0; k < j; ++k) {
-                sum -= L[static_cast<size_t>(i) * n + k] * L[static_cast<size_t>(j) * n + k];
+    if (n <= 0) return true;
+    constexpr int NB = 64;
+
+    if (n <= NB) {
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double sum = A[static_cast<size_t>(i) * n + j];
+                for (int k = 0; k < j; ++k) {
+                    sum -= L[static_cast<size_t>(i) * n + k] * L[static_cast<size_t>(j) * n + k];
+                }
+                if (i == j) {
+                    if (!(sum > 0.0) || !std::isfinite(sum)) return false;
+                    L[static_cast<size_t>(i) * n + j] = std::sqrt(sum);
+                } else {
+                    L[static_cast<size_t>(i) * n + j] = sum / L[static_cast<size_t>(j) * n + j];
+                }
             }
-            if (i == j) {
-                if (!(sum > 0.0) || !std::isfinite(sum)) return false;
-                L[static_cast<size_t>(i) * n + j] = std::sqrt(sum);
-            } else {
-                L[static_cast<size_t>(i) * n + j] = sum / L[static_cast<size_t>(j) * n + j];
+        }
+        return true;
+    }
+
+    // Copy lower triangle of A into L so we can update in-place via BLAS-3 DGEMM
+    for (int i = 0; i < n; ++i) {
+        std::memcpy(L.data() + static_cast<size_t>(i) * n, A.data() + static_cast<size_t>(i) * n, static_cast<size_t>(i + 1) * sizeof(double));
+    }
+
+    for (int j0 = 0; j0 < n; j0 += NB) {
+        const int jb = std::min(NB, n - j0);
+
+        // 1. Update diagonal panel L[j0:j0+jb, j0:j0+jb] -= L[j0:j0+jb, 0:j0] @ L[j0:j0+jb, 0:j0]^T
+        if (j0 > 0) {
+            fast_dgemm(
+                false, true, jb, jb, j0,
+                -1.0, L.data() + static_cast<size_t>(j0) * n, n,
+                L.data() + static_cast<size_t>(j0) * n, n,
+                1.0, L.data() + static_cast<size_t>(j0) * n + j0, n
+            );
+        }
+
+        // 2. Factor diagonal panel jb x jb
+        for (int i = 0; i < jb; ++i) {
+            double* li = L.data() + static_cast<size_t>(j0 + i) * n + j0;
+            for (int j = 0; j <= i; ++j) {
+                double* lj = L.data() + static_cast<size_t>(j0 + j) * n + j0;
+                double sum = li[j];
+                for (int k = 0; k < j; ++k) sum -= li[k] * lj[k];
+                if (i == j) {
+                    if (!(sum > 0.0) || !std::isfinite(sum)) return false;
+                    li[j] = std::sqrt(sum);
+                } else {
+                    li[j] = sum / lj[j];
+                }
+            }
+            for (int j = i + 1; j < jb; ++j) li[j] = 0.0;
+        }
+
+        const int rem = n - (j0 + jb);
+        if (rem > 0) {
+            // 3. Update sub-diagonal panel L[j0+jb:n, j0:j0+jb] -= L[j0+jb:n, 0:j0] @ L[j0:j0+jb, 0:j0]^T
+            if (j0 > 0) {
+                fast_dgemm(
+                    false, true, rem, jb, j0,
+                    -1.0, L.data() + static_cast<size_t>(j0 + jb) * n, n,
+                    L.data() + static_cast<size_t>(j0) * n, n,
+                    1.0, L.data() + static_cast<size_t>(j0 + jb) * n + j0, n
+                );
+            }
+            // 4. Triangular solve L[j0+jb:n, j0:j0+jb] <- L[j0+jb:n, j0:j0+jb] @ L_diag^{-T}
+            for (int i = j0 + jb; i < n; ++i) {
+                double* li = L.data() + static_cast<size_t>(i) * n + j0;
+                for (int j = 0; j < jb; ++j) {
+                    const double* lj = L.data() + static_cast<size_t>(j0 + j) * n + j0;
+                    double sum = li[j];
+                    for (int k = 0; k < j; ++k) sum -= li[k] * lj[k];
+                    li[j] = sum / lj[j];
+                }
             }
         }
     }
     return true;
+}
+
+// Cache-blocked BLAS-3 lower-triangular inverse: Linv = L^{-1} (L lower-triangular, non-singular).
+void invert_lower_triangular(const std::vector<double>& L, int n, std::vector<double>& Linv) {
+    Linv.assign(static_cast<size_t>(n) * n, 0.0);
+    if (n <= 0) return;
+    constexpr int NB = 64;
+
+    // 1. Invert each diagonal NB x NB block
+    for (int b0 = 0; b0 < n; b0 += NB) {
+        const int bs = std::min(NB, n - b0);
+        for (int i = 0; i < bs; ++i) {
+            const double diag = L[static_cast<size_t>(b0 + i) * n + (b0 + i)];
+            Linv[static_cast<size_t>(b0 + i) * n + (b0 + i)] = 1.0 / diag;
+            for (int j = 0; j < i; ++j) {
+                double s = 0.0;
+                for (int k = j; k < i; ++k) {
+                    s += L[static_cast<size_t>(b0 + i) * n + (b0 + k)] *
+                         Linv[static_cast<size_t>(b0 + k) * n + (b0 + j)];
+                }
+                Linv[static_cast<size_t>(b0 + i) * n + (b0 + j)] = -s / diag;
+            }
+        }
+    }
+
+    // 2. Compute off-diagonal blocks row-panel by row-panel via BLAS-3 DGEMM:
+    //    Linv[i0:i1, 0:i0] = -Linv[i0:i1, i0:i1] @ (L[i0:i1, 0:i0] @ Linv[0:i0, 0:i0])
+    std::vector<double> tmp;
+    for (int i0 = NB; i0 < n; i0 += NB) {
+        const int ib = std::min(NB, n - i0);
+        tmp.assign(static_cast<size_t>(ib) * i0, 0.0);
+        fast_dgemm(
+            false, false, ib, i0, i0,
+            1.0, L.data() + static_cast<size_t>(i0) * n, n,
+            Linv.data(), n,
+            0.0, tmp.data(), i0
+        );
+        fast_dgemm(
+            false, false, ib, i0, ib,
+            -1.0, Linv.data() + static_cast<size_t>(i0) * n + i0, n,
+            tmp.data(), i0,
+            0.0, Linv.data() + static_cast<size_t>(i0) * n, n
+        );
+    }
 }
 
 // Computes upper Cholesky U such that (H + damp*I)^{-1} = U^T U (standard GPTQ layout).
@@ -500,22 +611,9 @@ bool compute_gptq_hinv_upper(
                 A_rev[static_cast<size_t>(j) * K + i] = v;
             }
         }
-        // Use self-contained C++ Cholesky + triangular inverse to avoid LP64/ILP64
-        // LAPACK symbol collisions when libkiri_optimizer is loaded alongside NumPy/PyTorch BLAS.
         std::vector<double> L;
         if (cholesky_lower(A_rev, K, L)) {
-            Linv_rev.assign(static_cast<size_t>(K) * K, 0.0);
-            for (int i = 0; i < K; ++i) {
-                double diag = L[static_cast<size_t>(i) * K + i];
-                Linv_rev[static_cast<size_t>(i) * K + i] = 1.0 / diag;
-                for (int j = 0; j < i; ++j) {
-                    double s = 0.0;
-                    for (int k = j; k < i; ++k) {
-                        s += L[static_cast<size_t>(i) * K + k] * Linv_rev[static_cast<size_t>(k) * K + j];
-                    }
-                    Linv_rev[static_cast<size_t>(i) * K + j] = -s / diag;
-                }
-            }
+            invert_lower_triangular(L, K, Linv_rev);
             ok = true;
             break;
         }
@@ -1038,6 +1136,11 @@ enum class QuantMode {
     E8_2p0, // k=4
     E8_2p5, // k=5
     E8_3p0, // k=6
+    Trellis_1p0, // k_bits=2
+    Trellis_1p5, // k_bits=3
+    Trellis_2p0, // k_bits=4
+    Trellis_2p5, // k_bits=5
+    Trellis_3p0, // k_bits=6
     Auto,
 };
 
@@ -1048,29 +1151,39 @@ std::expected<QuantMode, std::string> parse_quant_mode(std::string_view s) {
     if (lo == "fp16" || lo == "f16" || lo == "16bit" || lo == "none" || lo == "dense") return QuantMode::Fp16;
     if (lo == "8bit" || lo == "8" || lo == "int8" || lo == "w8") return QuantMode::W8;
     if (lo == "4bit" || lo == "4" || lo == "int4" || lo == "w4") return QuantMode::W4;
-    if (lo == "1bit" || lo == "1.0bit" || lo == "1p0bit" || lo == "1" || lo == "e8_1p0" || lo == "e8_k2") return QuantMode::E8_1p0;
-    if (lo == "1.5bit" || lo == "1p5bit" || lo == "1.5" || lo == "e8_1p5" || lo == "e8_k3") return QuantMode::E8_1p5;
-    if (lo == "2bit" || lo == "2.0bit" || lo == "2p0bit" || lo == "2" || lo == "e8_2p0" || lo == "e8_k4") return QuantMode::E8_2p0;
-    if (lo == "2.5bit" || lo == "2p5bit" || lo == "2.5" || lo == "e8_2p5" || lo == "e8_k5") return QuantMode::E8_2p5;
-    if (lo == "3bit" || lo == "3.0bit" || lo == "3p0bit" || lo == "3" || lo == "e8_3p0" || lo == "e8_k6") return QuantMode::E8_3p0;
+    if (lo == "1bit" || lo == "1.0bit" || lo == "1p0bit" || lo == "1" || lo == "e8_1p0" || lo == "e8-1bit" || lo == "e8_k2") return QuantMode::E8_1p0;
+    if (lo == "1.5bit" || lo == "1p5bit" || lo == "1.5" || lo == "e8_1p5" || lo == "e8-1.5bit" || lo == "e8_k3") return QuantMode::E8_1p5;
+    if (lo == "2bit" || lo == "2.0bit" || lo == "2p0bit" || lo == "2" || lo == "e8_2p0" || lo == "e8-2bit" || lo == "e8_k4") return QuantMode::E8_2p0;
+    if (lo == "2.5bit" || lo == "2p5bit" || lo == "2.5" || lo == "e8_2p5" || lo == "e8-2.5bit" || lo == "e8_k5") return QuantMode::E8_2p5;
+    if (lo == "3bit" || lo == "3.0bit" || lo == "3p0bit" || lo == "3" || lo == "e8_3p0" || lo == "e8-3bit" || lo == "e8_k6") return QuantMode::E8_3p0;
+    if (lo == "trellis_1p0" || lo == "trellis-1bit" || lo == "trellis_1bit" || lo == "trellis_1.0") return QuantMode::Trellis_1p0;
+    if (lo == "trellis_1p5" || lo == "trellis-1.5bit" || lo == "trellis_1.5bit" || lo == "trellis_1.5") return QuantMode::Trellis_1p5;
+    if (lo == "trellis" || lo == "trellis_2p0" || lo == "trellis-2bit" || lo == "trellis_2bit" || lo == "trellis_2.0") return QuantMode::Trellis_2p0;
+    if (lo == "trellis_2p5" || lo == "trellis-2.5bit" || lo == "trellis_2.5bit" || lo == "trellis_2.5") return QuantMode::Trellis_2p5;
+    if (lo == "trellis_3p0" || lo == "trellis-3bit" || lo == "trellis_3bit" || lo == "trellis_3.0") return QuantMode::Trellis_3p0;
     if (lo == "auto") return QuantMode::Auto;
     return std::unexpected(
         "unknown precision '" + std::string(s) +
-        "' (expected: auto, fp16, 8bit, 4bit, 3bit, 2.5bit, 2bit, 1.5bit, 1bit)"
+        "' (expected: auto, fp16, 8bit, 4bit, 3bit, 2.5bit, 2bit, 1.5bit, 1bit, trellis_1p0..trellis_3p0)"
     );
 }
 
 std::string_view quant_mode_name(QuantMode m) {
     switch (m) {
-        case QuantMode::Fp16:   return "fp16";
-        case QuantMode::W8:     return "8bit";
-        case QuantMode::W4:     return "4bit";
-        case QuantMode::E8_1p0: return "1bit";
-        case QuantMode::E8_1p5: return "1.5bit";
-        case QuantMode::E8_2p0: return "2bit";
-        case QuantMode::E8_2p5: return "2.5bit";
-        case QuantMode::E8_3p0: return "3bit";
-        case QuantMode::Auto:   return "auto";
+        case QuantMode::Fp16:        return "fp16";
+        case QuantMode::W8:          return "8bit";
+        case QuantMode::W4:          return "4bit";
+        case QuantMode::E8_1p0:      return "1bit";
+        case QuantMode::E8_1p5:      return "1.5bit";
+        case QuantMode::E8_2p0:      return "2bit";
+        case QuantMode::E8_2p5:      return "2.5bit";
+        case QuantMode::E8_3p0:      return "3bit";
+        case QuantMode::Trellis_1p0: return "trellis_1p0";
+        case QuantMode::Trellis_1p5: return "trellis_1p5";
+        case QuantMode::Trellis_2p0: return "trellis_2p0";
+        case QuantMode::Trellis_2p5: return "trellis_2p5";
+        case QuantMode::Trellis_3p0: return "trellis_3p0";
+        case QuantMode::Auto:        return "auto";
     }
     return "8bit";
 }
@@ -1086,11 +1199,23 @@ int e8_k_level(QuantMode m) {
     }
 }
 
+int trellis_k_bits(QuantMode m) {
+    switch (m) {
+        case QuantMode::Trellis_1p0: return 2;
+        case QuantMode::Trellis_1p5: return 3;
+        case QuantMode::Trellis_2p0: return 4;
+        case QuantMode::Trellis_2p5: return 5;
+        case QuantMode::Trellis_3p0: return 6;
+        default: return 0;
+    }
+}
+
 struct QuantizedArtifact {
     std::string target_op;
     std::map<std::string, WeightTensor> tensors;
     std::vector<std::pair<std::string, int64_t>> int_attrs;
     std::vector<std::pair<std::string, bool>> bool_attrs;
+    std::vector<std::pair<std::string, std::string>> str_attrs;
     double distortion = 0.0;
     size_t weight_bytes = 0;
 };
@@ -1695,6 +1820,408 @@ std::expected<QuantizedArtifact, std::string> quantize_e8(
     return art;
 }
 
+// Compute lower Cholesky L of damped symmetric H (H_reg = L L^T) and K_mat = L^{-1} for Col-Trellis OBQ.
+bool compute_trellis_obq_cholesky(
+    const std::vector<double>& H,
+    int K,
+    double damp_ratio,
+    std::vector<double>& L_diag,
+    std::vector<double>& K_mat
+) {
+    if (static_cast<int64_t>(H.size()) != static_cast<int64_t>(K) * K || K <= 0) return false;
+    double mean_diag = 0.0;
+    for (int i = 0; i < K; ++i) mean_diag += std::max(H[static_cast<size_t>(i) * K + i], 0.0);
+    mean_diag = std::max(mean_diag / static_cast<double>(K), 1e-8);
+
+    std::vector<double> A(static_cast<size_t>(K) * K, 0.0);
+    double damp = damp_ratio * mean_diag;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        for (int i = 0; i < K; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double v = 0.5 * (H[static_cast<size_t>(i) * K + j] + H[static_cast<size_t>(j) * K + i]);
+                if (i == j) v += damp;
+                A[static_cast<size_t>(i) * K + j] = v;
+                A[static_cast<size_t>(j) * K + i] = v;
+            }
+        }
+        std::vector<double> L;
+        if (cholesky_lower(A, K, L)) {
+            L_diag.resize(static_cast<size_t>(K));
+            for (int i = 0; i < K; ++i) L_diag[static_cast<size_t>(i)] = L[static_cast<size_t>(i) * K + i];
+            invert_lower_triangular(L, K, K_mat);
+            return true;
+        }
+        damp *= 10.0;
+    }
+    return false;
+}
+
+std::vector<int> build_trellis_act_order_perm(const std::vector<double>& g_diag, int K, int group_size) {
+    const int n_full_g = K / group_size;
+    std::vector<int> grp_order(static_cast<size_t>(n_full_g));
+    std::iota(grp_order.begin(), grp_order.end(), 0);
+    std::sort(grp_order.begin(), grp_order.end(), [&](int a, int b) {
+        double ma = -1.0, mb = -1.0;
+        for (int c = a * group_size; c < (a + 1) * group_size; ++c) ma = std::max(ma, g_diag[static_cast<size_t>(c)]);
+        for (int c = b * group_size; c < (b + 1) * group_size; ++c) mb = std::max(mb, g_diag[static_cast<size_t>(c)]);
+        return ma < mb;
+    });
+    std::vector<int> perm;
+    perm.reserve(static_cast<size_t>(K));
+    for (int gi : grp_order) {
+        std::vector<int> cols(static_cast<size_t>(group_size));
+        std::iota(cols.begin(), cols.end(), gi * group_size);
+        std::sort(cols.begin(), cols.end(), [&](int a, int b) {
+            return g_diag[static_cast<size_t>(a)] < g_diag[static_cast<size_t>(b)];
+        });
+        perm.insert(perm.end(), cols.begin(), cols.end());
+    }
+    const int tail_start = n_full_g * group_size;
+    if (tail_start < K) {
+        std::vector<int> cols(static_cast<size_t>(K - tail_start));
+        std::iota(cols.begin(), cols.end(), tail_start);
+        std::sort(cols.begin(), cols.end(), [&](int a, int b) {
+            return g_diag[static_cast<size_t>(a)] < g_diag[static_cast<size_t>(b)];
+        });
+        perm.insert(perm.end(), cols.begin(), cols.end());
+    }
+    return perm;
+}
+
+// Quantize linear weight to Output-Axis Bitshift-Trellis (`Col-Trellis`, `trellis_linear`)
+// with optional FWHT rotation, whole-group act_order + exact 1-col Reverse-Cholesky OBQ,
+// 2-sweep post-Viterbi scale refit, `f16` / `uint8_row` scale packing, and optional LRQ.
+std::expected<QuantizedArtifact, std::string> quantize_trellis(
+    const std::vector<double>& W_orig,
+    int N,
+    int K,
+    int k_bits,
+    int group_size,
+    bool use_obq,
+    bool use_fwht,
+    int req_fwht_bs,
+    uint64_t fwht_seed,
+    const std::vector<double>* H,
+    int lrq_rank = 0,
+    int lrq_bits = 8,
+    bool compute_distortion = true,
+    const PreparedLayer* prepared = nullptr,
+    bool use_u8_scales = true,
+    int trellis_L = 12,
+    int trellis_tile_n = 256,
+    std::string_view codebook_mode = "ih4",
+    uint32_t trellis_seed = 0x5452454Cu
+) {
+    if (trellis_L != 10 && trellis_L != 11 && trellis_L != 12 && trellis_L != 14) {
+        return std::unexpected("unsupported trellis_L=" + std::to_string(trellis_L) + " (expected 10, 11, 12, or 14)");
+    }
+    if (k_bits < 2 || k_bits > 6 || k_bits >= trellis_L) {
+        return std::unexpected("unsupported trellis k_bits=" + std::to_string(k_bits));
+    }
+    const int cb_id = (codebook_mode == "gauss_inv") ? 0 : 1;
+    const std::string cb_name = (cb_id == 0) ? "gauss_inv" : "ih4";
+    const int gs = (group_size <= 0) ? K : std::min(K, group_size);
+    const int n_g = (K + gs - 1) / gs;
+    const int tile_n = std::max(2, trellis_tile_n);
+
+    int fwht_bs = 0;
+    std::vector<int8_t> signs_local;
+    const int8_t* signs_ptr = nullptr;
+    std::vector<double> W_rot;
+    std::vector<double> H_work;
+    const std::vector<double>* H_eff = H;
+
+    if (prepared && prepared->N == N && prepared->K == K) {
+        fwht_bs = use_fwht ? prepared->fwht_bs : 0;
+        if (fwht_bs > 0) {
+            signs_ptr = prepared->signs.data();
+            W_rot = prepared->W_rot;
+            H_eff = prepared->has_H_rot ? &prepared->H_rot : nullptr;
+        } else {
+            W_rot = W_orig;
+        }
+    } else {
+        fwht_bs = use_fwht ? choose_fwht_block_size(K, req_fwht_bs) : 0;
+        W_rot = W_orig;
+        if (fwht_bs > 0) {
+            signs_local = make_fwht_signs(K, fwht_seed);
+            signs_ptr = signs_local.data();
+            for (int r = 0; r < N; ++r) {
+                fwht_rotate_row_f64(W_rot.data() + static_cast<size_t>(r) * K, K, signs_ptr, fwht_bs);
+            }
+            if (H && static_cast<int64_t>(H->size()) == static_cast<int64_t>(K) * K) {
+                H_work = *H;
+                fwht_rotate_hessian_f64(H_work, K, signs_ptr, fwht_bs);
+                H_eff = &H_work;
+            }
+        }
+    }
+
+    // Build procedural codebook LUT [1 << L, 2]
+    std::vector<float> lut(static_cast<size_t>(1u << trellis_L) * 2u, 0.0f);
+    if (int rc = kiri_cpu_trellis_build_lut(trellis_L, cb_id, trellis_seed, lut.data()); rc != 0) {
+        return std::unexpected("kiri_cpu_trellis_build_lut failed with rc=" + std::to_string(rc));
+    }
+
+    // Optional act_order permutation + lower Cholesky OBQ
+    std::vector<double> W_in = W_rot;
+    std::vector<int> col_perm;
+    std::vector<double> g_diag_perm;
+    std::vector<double> L_diag;
+    std::vector<double> K_mat;
+    bool obq_active = false;
+
+    if (use_obq && H_eff && static_cast<int64_t>(H_eff->size()) == static_cast<int64_t>(K) * K) {
+        std::vector<double> g_diag(static_cast<size_t>(K), 0.0);
+        for (int c = 0; c < K; ++c) g_diag[static_cast<size_t>(c)] = std::max((*H_eff)[static_cast<size_t>(c) * K + c], 0.0);
+        col_perm = build_trellis_act_order_perm(g_diag, K, gs);
+
+        std::vector<double> H_perm(static_cast<size_t>(K) * K, 0.0);
+        g_diag_perm.resize(static_cast<size_t>(K));
+        for (int i = 0; i < K; ++i) {
+            const int pi = col_perm[static_cast<size_t>(i)];
+            g_diag_perm[static_cast<size_t>(i)] = g_diag[static_cast<size_t>(pi)];
+            for (int j = 0; j < K; ++j) {
+                H_perm[static_cast<size_t>(i) * K + j] = (*H_eff)[static_cast<size_t>(pi) * K + col_perm[static_cast<size_t>(j)]];
+            }
+        }
+        if (compute_trellis_obq_cholesky(H_perm, K, 0.01, L_diag, K_mat)) {
+            obq_active = true;
+            for (int r = 0; r < N; ++r) {
+                const double* src = W_rot.data() + static_cast<size_t>(r) * K;
+                double* dst = W_in.data() + static_cast<size_t>(r) * K;
+                for (int c = 0; c < K; ++c) dst[c] = src[col_perm[static_cast<size_t>(c)]];
+            }
+        } else {
+            col_perm.clear();
+            g_diag_perm.clear();
+        }
+    }
+
+    auto calc_tb = [&](int rows) -> int {
+        const int steps = (rows + 1) / 2;
+        return ((trellis_L - k_bits) + steps * k_bits + 7) / 8;
+    };
+    const int n_full = N / tile_n;
+    const int rem = N % tile_n;
+    const int tb_full = calc_tb(tile_n);
+    const int tb_last = (rem > 0) ? calc_tb(rem) : 0;
+    const size_t code_bytes = static_cast<size_t>(n_full) * K * tb_full +
+                              (rem > 0 ? static_cast<size_t>(K) * tb_last : 0) + 4u;
+
+    const double rate = 0.5 * static_cast<double>(k_bits);
+    const double rd_scale = std::sqrt(std::max(1.0 - std::pow(2.0, -2.0 * rate), 1e-6));
+
+    std::vector<double> scales(static_cast<size_t>(N) * n_g, 1.0);
+    std::vector<uint8_t> codes_packed(code_bytes, 0);
+    std::vector<double> out_u(static_cast<size_t>(N) * K, 0.0);
+
+    int rc = kiri_cpu_trellis_col_obq_f64(
+        W_in.data(),
+        obq_active ? L_diag.data() : nullptr,
+        obq_active ? K_mat.data() : nullptr,
+        obq_active ? g_diag_perm.data() : nullptr,
+        obq_active ? col_perm.data() : nullptr,
+        lut.data(),
+        N, K, trellis_L, k_bits, tile_n, gs, rd_scale,
+        scales.data(),
+        codes_packed.data(),
+        out_u.data(),
+        kiri_cpu_quant_get_num_threads()
+    );
+    if (rc != 0) {
+        return std::unexpected("kiri_cpu_trellis_col_obq_f64 failed with rc=" + std::to_string(rc));
+    }
+
+    // Post-Viterbi 2-sweep group-scale refit (Hessian coordinate descent if H_eff available, else closed-form LS)
+    if (H_eff && static_cast<int64_t>(H_eff->size()) == static_cast<int64_t>(K) * K) {
+        std::vector<double> W_hat_tmp(static_cast<size_t>(N) * K, 0.0);
+        for (int r = 0; r < N; ++r) {
+            for (int c = 0; c < K; ++c) {
+                W_hat_tmp[static_cast<size_t>(r) * K + c] =
+                    out_u[static_cast<size_t>(r) * K + c] * scales[static_cast<size_t>(r) * n_g + (c / gs)];
+            }
+        }
+        std::vector<double> W_g(static_cast<size_t>(N) * K, 0.0);
+        std::vector<double> Wh_g(static_cast<size_t>(N) * K, 0.0);
+        fast_dgemm(false, false, N, K, K, 1.0, W_rot.data(), K, H_eff->data(), K, 0.0, W_g.data(), K);
+        fast_dgemm(false, false, N, K, K, 1.0, W_hat_tmp.data(), K, H_eff->data(), K, 0.0, Wh_g.data(), K);
+
+        std::vector<double> ug(static_cast<size_t>(N) * gs);
+        std::vector<double> ug_g(static_cast<size_t>(N) * gs);
+        std::vector<double> delta_ug(static_cast<size_t>(N) * gs);
+        for (int sw = 0; sw < 2; ++sw) {
+            for (int gi = 0; gi < n_g; ++gi) {
+                const int c0 = gi * gs;
+                const int d = std::min(gs, K - c0);
+                for (int r = 0; r < N; ++r) {
+                    std::memcpy(ug.data() + static_cast<size_t>(r) * d,
+                                out_u.data() + static_cast<size_t>(r) * K + c0,
+                                static_cast<size_t>(d) * sizeof(double));
+                }
+                // ug_g = ug @ H_eff[c0:c0+d, c0:c0+d]
+                fast_dgemm(false, false, N, d, d, 1.0, ug.data(), d,
+                           H_eff->data() + static_cast<size_t>(c0) * K + c0, K, 0.0, ug_g.data(), d);
+                bool any_change = false;
+                for (int r = 0; r < N; ++r) {
+                    double denom = 0.0, res_dot = 0.0;
+                    const double* ugr = ug.data() + static_cast<size_t>(r) * d;
+                    const double* uggr = ug_g.data() + static_cast<size_t>(r) * d;
+                    const double* wgr = W_g.data() + static_cast<size_t>(r) * K + c0;
+                    const double* whgr = Wh_g.data() + static_cast<size_t>(r) * K + c0;
+                    for (int j = 0; j < d; ++j) {
+                        denom += uggr[j] * ugr[j];
+                        res_dot += (wgr[j] - whgr[j]) * ugr[j];
+                    }
+                    double cur_s = scales[static_cast<size_t>(r) * n_g + gi];
+                    double new_s = (denom > 1e-24) ? std::max((cur_s * denom + res_dot) / denom, 1e-8) : cur_s;
+                    double delta = new_s - cur_s;
+                    if (std::abs(delta) > 0.0) any_change = true;
+                    scales[static_cast<size_t>(r) * n_g + gi] = new_s;
+                    double* dugr = delta_ug.data() + static_cast<size_t>(r) * d;
+                    for (int j = 0; j < d; ++j) dugr[j] = ugr[j] * delta;
+                }
+                if (any_change) {
+                    fast_dgemm(false, false, N, K, d, 1.0, delta_ug.data(), d,
+                               H_eff->data() + static_cast<size_t>(c0) * K, K, 1.0, Wh_g.data(), K);
+                }
+            }
+        }
+    } else {
+        for (int r = 0; r < N; ++r) {
+            for (int gi = 0; gi < n_g; ++gi) {
+                const int c0 = gi * gs;
+                const int c1 = std::min(K, c0 + gs);
+                double denom = 0.0, numer = 0.0;
+                const double* wr = W_rot.data() + static_cast<size_t>(r) * K;
+                const double* ur = out_u.data() + static_cast<size_t>(r) * K;
+                for (int c = c0; c < c1; ++c) {
+                    denom += ur[c] * ur[c];
+                    numer += wr[c] * ur[c];
+                }
+                if (denom > 1e-24) {
+                    scales[static_cast<size_t>(r) * n_g + gi] = std::max(numer / denom, 1e-8);
+                }
+            }
+        }
+    }
+
+    QuantizedArtifact art;
+    art.target_op = "trellis_linear";
+    WeightTensor c_wt = make_u8_tensor(codes_packed, {static_cast<int64_t>(codes_packed.size())});
+    art.weight_bytes = c_wt.nbytes();
+    art.tensors.emplace("codes", std::move(c_wt));
+
+    const bool pack_u8_scales = use_u8_scales && (n_g >= 2);
+    std::vector<double> eff_scales(static_cast<size_t>(N) * n_g, 0.0);
+    if (pack_u8_scales) {
+        std::vector<uint8_t> u8_scales(static_cast<size_t>(N) * n_g, 0);
+        std::vector<double> scale_rows(static_cast<size_t>(N), 1e-6);
+        for (int r = 0; r < N; ++r) {
+            double rmax = 0.0;
+            for (int g = 0; g < n_g; ++g) rmax = std::max(rmax, std::abs(scales[static_cast<size_t>(r) * n_g + g]));
+            double rmax_f16 = static_cast<double>(fp16_bits_to_f32(f32_to_fp16_bits(static_cast<float>(std::max(rmax, 1e-6)))));
+            if (!(rmax_f16 > 0.0)) rmax_f16 = 1e-6;
+            scale_rows[static_cast<size_t>(r)] = rmax_f16;
+            for (int g = 0; g < n_g; ++g) {
+                int q = static_cast<int>(std::llround(std::clamp(scales[static_cast<size_t>(r) * n_g + g] / rmax_f16 * 255.0, 0.0, 255.0)));
+                if (q < 1 && scales[static_cast<size_t>(r) * n_g + g] > 0.0) q = 1;
+                q = std::clamp(q, 0, 255);
+                u8_scales[static_cast<size_t>(r) * n_g + g] = static_cast<uint8_t>(q);
+                eff_scales[static_cast<size_t>(r) * n_g + g] = static_cast<double>(
+                    fp16_bits_to_f32(f32_to_fp16_bits(static_cast<float>(rmax_f16 * (static_cast<double>(q) / 255.0))))
+                );
+            }
+        }
+        WeightTensor s_wt = make_u8_tensor(u8_scales, {N, n_g});
+        WeightTensor sr_wt = make_f16_tensor_from_f64(scale_rows, {N, 1});
+        art.weight_bytes += s_wt.nbytes() + sr_wt.nbytes();
+        art.tensors.emplace("scales", std::move(s_wt));
+        art.tensors.emplace("scale_row", std::move(sr_wt));
+    } else {
+        for (size_t i = 0; i < scales.size(); ++i) {
+            eff_scales[i] = static_cast<double>(fp16_bits_to_f32(f32_to_fp16_bits(static_cast<float>(scales[i]))));
+        }
+        WeightTensor s_wt = make_f16_tensor_from_f64(scales, {N, n_g});
+        art.weight_bytes += s_wt.nbytes();
+        art.tensors.emplace("scales", std::move(s_wt));
+    }
+
+    if (fwht_bs > 0 && signs_ptr != nullptr) {
+        std::vector<int8_t> sg_copy(signs_ptr, signs_ptr + K);
+        WeightTensor sg_wt = make_i8_tensor(sg_copy, {K});
+        art.weight_bytes += sg_wt.nbytes();
+        art.tensors.emplace("fwht_signs", std::move(sg_wt));
+        art.int_attrs.emplace_back("fwht_block_size", fwht_bs);
+    }
+
+    art.int_attrs.emplace_back("L", trellis_L);
+    art.int_attrs.emplace_back("k_bits", k_bits);
+    art.int_attrs.emplace_back("tile_n", tile_n);
+    art.int_attrs.emplace_back("group_size", gs);
+    art.int_attrs.emplace_back("trellis_seed", static_cast<int64_t>(trellis_seed));
+    art.str_attrs.emplace_back("codebook_mode", cb_name);
+
+    const bool need_w_hat = compute_distortion || (lrq_rank > 0);
+    std::vector<double> W_hat(need_w_hat ? static_cast<size_t>(N) * K : 0, 0.0);
+    if (need_w_hat) {
+        for (int r = 0; r < N; ++r) {
+            for (int c = 0; c < K; ++c) {
+                W_hat[static_cast<size_t>(r) * K + c] =
+                    out_u[static_cast<size_t>(r) * K + c] * eff_scales[static_cast<size_t>(r) * n_g + (c / gs)];
+            }
+        }
+        if (compute_distortion && lrq_rank <= 0) {
+            art.distortion = compute_weighted_distortion(W_rot, W_hat, N, K, H_eff);
+        }
+    }
+
+    // Optional native LRQ residual branch
+    const int eff_rank = std::min({std::max(0, lrq_rank), N, K});
+    if (eff_rank > 0) {
+        std::vector<double> W_hat_unrot = W_hat;
+        if (fwht_bs > 0 && signs_ptr != nullptr) {
+            for (int r = 0; r < N; ++r) {
+                fwht_unrotate_row_f64(W_hat_unrot.data() + static_cast<size_t>(r) * K, K, signs_ptr, fwht_bs);
+            }
+        }
+        std::vector<double> E(static_cast<size_t>(N) * K);
+        for (size_t i = 0; i < E.size(); ++i) E[i] = W_orig[i] - W_hat_unrot[i];
+        std::vector<double> U_fac, V_fac;
+        fit_low_rank_residual(E, N, K, eff_rank, fwht_seed, U_fac, V_fac);
+        std::vector<double> U_hat, V_hat;
+        if (lrq_bits == 16) {
+            WeightTensor u_wt = make_f16_tensor_from_f64(U_fac, {N, eff_rank});
+            WeightTensor v_wt = make_f16_tensor_from_f64(V_fac, {eff_rank, K});
+            art.weight_bytes += u_wt.nbytes() + v_wt.nbytes();
+            art.tensors.emplace("lrq_u", std::move(u_wt));
+            art.tensors.emplace("lrq_v", std::move(v_wt));
+            if (compute_distortion) { U_hat = std::move(U_fac); V_hat = std::move(V_fac); }
+        } else {
+            std::vector<int8_t> qu, qv;
+            std::vector<double> su, sv;
+            quantize_row_i8_f16(U_fac, N, eff_rank, qu, su, U_hat);
+            quantize_row_i8_f16(V_fac, eff_rank, K, qv, sv, V_hat);
+            WeightTensor u_wt = make_i8_tensor(qu, {N, eff_rank});
+            WeightTensor us_wt = make_f16_tensor_from_f64(su, {N, 1});
+            WeightTensor v_wt = make_i8_tensor(qv, {eff_rank, K});
+            WeightTensor vs_wt = make_f16_tensor_from_f64(sv, {eff_rank, 1});
+            art.weight_bytes += u_wt.nbytes() + us_wt.nbytes() + v_wt.nbytes() + vs_wt.nbytes();
+            art.tensors.emplace("lrq_u", std::move(u_wt));
+            art.tensors.emplace("lrq_u_scales", std::move(us_wt));
+            art.tensors.emplace("lrq_v", std::move(v_wt));
+            art.tensors.emplace("lrq_v_scales", std::move(vs_wt));
+            art.int_attrs.emplace_back("lrq_group_size", 0);
+        }
+        if (compute_distortion) {
+            fast_dgemm(false, false, N, K, eff_rank, 1.0, U_hat.data(), eff_rank, V_hat.data(), K, 1.0, W_hat_unrot.data(), K);
+            art.distortion = compute_weighted_distortion(W_orig, W_hat_unrot, N, K, H);
+        }
+    }
+
+    return art;
+}
+
 std::expected<QuantizedArtifact, std::string> quantize_for_mode_prepared(
     QuantMode mode,
     const std::vector<double>& W_orig,
@@ -1712,7 +2239,11 @@ std::expected<QuantizedArtifact, std::string> quantize_for_mode_prepared(
     std::string_view effort,
     bool compute_distortion,
     const PreparedLayer* prepared,
-    bool use_u8_scales
+    bool use_u8_scales,
+    int trellis_L = 12,
+    int trellis_tile_n = 256,
+    std::string_view trellis_codebook = "ih4",
+    uint32_t trellis_seed = 0x5452454Cu
 ) {
     if (mode == QuantMode::W8) {
         return quantize_scalar_wn(W_orig, N, K, 8, group_size, use_obq, H, compute_distortion,
@@ -1721,6 +2252,12 @@ std::expected<QuantizedArtifact, std::string> quantize_for_mode_prepared(
     if (mode == QuantMode::W4) {
         return quantize_scalar_wn(W_orig, N, K, 4, group_size, use_obq, H, compute_distortion,
                                   (prepared && prepared->has_U_orig) ? &prepared->U_orig : nullptr);
+    }
+    int tk = trellis_k_bits(mode);
+    if (tk >= 2) {
+        return quantize_trellis(W_orig, N, K, tk, group_size, use_obq, use_fwht, fwht_bs, seed, H,
+                                lrq_rank, lrq_bits, compute_distortion, prepared, use_u8_scales,
+                                trellis_L, trellis_tile_n, trellis_codebook, trellis_seed);
     }
     int k = e8_k_level(mode);
     if (k >= 2) {
@@ -1767,7 +2304,7 @@ size_t pattern_specificity(std::string_view pat) {
     return lit;
 }
 
-// Parse `pat1:mode1[:rank=<r>]|pat2:mode2[:rank=<r>]` (also accepts legacy `lrq=<r>`)
+// Parse `pat1:mode1[:rank=<r>]|pat2:mode2[:rank=<r>]`
 std::vector<QuantRule> parse_quant_rules(std::string_view raw) {
     std::vector<QuantRule> out;
     for (const auto& entry : split_list(raw, '|')) {
@@ -1782,8 +2319,6 @@ std::vector<QuantRule> parse_quant_rules(std::string_view raw) {
         for (size_t i = 2; i < parts.size(); ++i) {
             if (parts[i].starts_with("rank=")) {
                 try { r.lrq_rank = std::stoi(parts[i].substr(5)); } catch (...) {}
-            } else if (parts[i].starts_with("lrq=")) {
-                try { r.lrq_rank = std::stoi(parts[i].substr(4)); } catch (...) {}
             }
         }
         out.push_back(std::move(r));
@@ -1803,7 +2338,7 @@ const QuantRule* match_quant_rule(std::string_view wkey, const std::vector<Quant
     return best;
 }
 
-// Multi-Function Graph IR v2 ModulePass: quantizes shared weights ONCE across all functions.
+// Multi-Function Graph IR ModulePass: quantizes shared weights ONCE across all functions.
 class GraphQuantizePass final : public ModulePass {
 public:
     std::string_view name() const override { return "graph-quantize"; }
@@ -1825,6 +2360,10 @@ public:
         const std::string effort = ctx.get_opt("effort", "balanced");
         const std::string scale_quant = ctx.get_opt("scale_quant", "f16");
         const bool use_u8_scales = (scale_quant == "uint8_row" || scale_quant == "u8_row" || scale_quant == "u8");
+        const int trellis_L = ctx.get_opt_int("trellis_L", 12);
+        const int trellis_tile_n = ctx.get_opt_int("trellis_tile_n", 256);
+        const std::string trellis_codebook = ctx.get_opt("trellis_codebook", "ih4");
+        const uint32_t trellis_seed = static_cast<uint32_t>(ctx.get_opt_int("trellis_seed", 0x5452454C));
         const double budget_bytes = ctx.get_opt_double("budget_bytes", 0.0);
         const double budget_ratio = ctx.get_opt_double("budget_ratio", 0.0);
         const double budget_lat = ctx.get_opt_double("budget_latency_us", 0.0);
@@ -1911,8 +2450,8 @@ public:
             };
             std::unordered_map<std::string, std::string> group_rep;
             for (const auto& ref : refs) {
-                bool is_e8_or_auto = (e8_k_level(ref.mode) >= 2) || (ref.mode == QuantMode::Auto);
-                if (!is_e8_or_auto) continue;
+                bool is_rot_quant = (e8_k_level(ref.mode) >= 2) || (trellis_k_bits(ref.mode) >= 2) || (ref.mode == QuantMode::Auto);
+                if (!is_rot_quant) continue;
                 int eff_bs = choose_fwht_block_size(ref.K, fwht_bs);
                 if (eff_bs <= 0) continue;
                 uf_find(uf_find, ref.wkey);
@@ -1940,6 +2479,7 @@ public:
             std::map<std::string, std::string> weight_keys;
             std::vector<std::pair<std::string, int64_t>> int_attrs;
             std::vector<std::pair<std::string, bool>> bool_attrs;
+            std::vector<std::pair<std::string, std::string>> str_attrs;
             size_t weight_bytes = 0;
         };
         std::unordered_map<std::string, StoredArtifact> shared_cache;
@@ -1951,6 +2491,7 @@ public:
                 sa.target_op = fresh->target_op;
                 sa.int_attrs = fresh->int_attrs;
                 sa.bool_attrs = fresh->bool_attrs;
+                sa.str_attrs = fresh->str_attrs;
                 sa.weight_bytes = fresh->weight_bytes;
                 for (auto& [role, wt] : fresh->tensors) {
                     sa.weight_keys[role] = mod.weights->add_unique(ref.wkey + "." + role, std::move(wt));
@@ -1984,6 +2525,7 @@ public:
             }
             for (const auto& [k, v] : sa.int_attrs) json_set(op->attrs, k, make_json_int(v));
             for (const auto& [k, v] : sa.bool_attrs) json_set(op->attrs, k, make_json_bool(v));
+            for (const auto& [k, v] : sa.str_attrs) json_set(op->attrs, k, make_json_string(v));
 
             ctx.remarks.push_back(PassRemark{
                 RemarkKind::Applied, "graph-quantize", fn.name, ref.oid, sa.target_op,
@@ -2019,7 +2561,8 @@ public:
             auto art = quantize_for_mode_prepared(
                 ref.mode, *wf, ref.N, ref.K,
                 group_size, use_obq, use_fwht, fwht_bs, ref.seed, ref.H,
-                ref.lrq_rank, lrq_bits, ecvq_lambda, effort, /*compute_distortion=*/false, nullptr, use_u8_scales
+                ref.lrq_rank, lrq_bits, ecvq_lambda, effort, /*compute_distortion=*/false, nullptr, use_u8_scales,
+                trellis_L, trellis_tile_n, trellis_codebook, trellis_seed
             );
             if (!art) return std::unexpected(art.error());
             store_and_apply(ref, ckey, &(*art));
@@ -2124,7 +2667,7 @@ void register_quant_and_pgo_passes(PassRegistry& pass_reg) {
          "PGO/weight-importance RD-guided FFN/MLP width carving", false, 2});
     pass_reg.register_module_pass<GraphQuantizePass>(
         {"graph-quantize", {"quantize-graph"}, PassPhase::Legalize,
-         "Native W8/W4/E8+LRQ quantization with Cholesky OBQ, FWHT, glob rules & multi-fn v2 sharing", true, 2});
+         "Native W8/W4/E8/Col-Trellis+LRQ quantization with Cholesky OBQ, FWHT, glob rules & multi-fn sharing", true, 2});
 }
 
 namespace quant_detail {
@@ -2188,6 +2731,7 @@ std::expected<QuantizedArtifact, std::string> quantize_scalar_wn(
     out.tensors = std::move(r->tensors);
     out.int_attrs = std::move(r->int_attrs);
     out.bool_attrs = std::move(r->bool_attrs);
+    out.str_attrs = std::move(r->str_attrs);
     out.distortion = r->distortion;
     out.weight_bytes = r->weight_bytes;
     return out;
@@ -2209,6 +2753,7 @@ std::expected<QuantizedArtifact, std::string> quantize_for_mode(
     out.tensors = std::move(r->tensors);
     out.int_attrs = std::move(r->int_attrs);
     out.bool_attrs = std::move(r->bool_attrs);
+    out.str_attrs = std::move(r->str_attrs);
     out.distortion = r->distortion;
     out.weight_bytes = r->weight_bytes;
     return out;

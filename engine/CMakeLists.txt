@@ -85,12 +85,14 @@ set(KIRI_OPTIMIZER_SOURCES
     src/kiri_target.cpp
     src/kiri_pass_manager.cpp
     src/kiri_solver.cpp
+    src/kiri_loop_align.cpp
     src/kiri_orchestrator.cpp
     src/passes/kiri_builtin_passes.cpp
     src/passes/kiri_quant_passes.cpp
     src/passes/kiri_vertical_passes.cpp
     src/kiri_optimizer_c_api.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../kiri/kernels/cpu/kiri_cpu_quant_kernels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../kiri/kernels/cpu/kiri_cpu_trellis_kernels.cpp
 )
 
 function(kiri_configure_optimizer_target target_name)

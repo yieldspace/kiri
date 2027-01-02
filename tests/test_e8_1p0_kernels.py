@@ -117,9 +117,7 @@ def test_cpu_e8_1p0_parity_all_regimes() -> None:
         )
 
 
-def test_cpu_e8_1p0_conv1d_and_checkpoint_roundtrip() -> None:
-    from kiri.checkpoint import load_carved, save_carved
-
+def test_cpu_e8_1p0_conv1d_fused_parity() -> None:
     g = torch.Generator().manual_seed(77)
     conv = nn.Conv1d(32, 48, kernel_size=3, padding=1)
     with torch.no_grad():
@@ -147,20 +145,6 @@ def test_cpu_e8_1p0_conv1d_and_checkpoint_roundtrip() -> None:
     with torch.no_grad():
         y_fused = qconv(x)
     assert (y_fused - y_ref).abs().max().item() < 2e-4
-
-    # Checkpoint save/load roundtrip with compression (verifies codec.py skips Voronoi shell_rank for k=2)
-    lin = _make_e8_1p0_linear(128, 64, group_size=64, use_fwht=True, bias=True)
-    model = nn.Sequential(lin)
-    x_lin = torch.randn(4, 128, generator=g)
-    with torch.no_grad():
-        y_before = model(x_lin)
-    with tempfile.TemporaryDirectory() as td:
-        ckpt = os.path.join(td, "e8_1p0_ckpt")
-        save_carved(model, ckpt, compress="auto")
-        loaded, _ = load_carved(ckpt, model_fn=lambda: nn.Sequential(nn.Linear(128, 64, bias=True)))
-        with torch.no_grad():
-            y_after = loaded(x_lin)
-    assert (y_before - y_after).abs().max().item() < 1e-6
 
 
 def test_mps_e8_1p0_graceful_fallback() -> None:

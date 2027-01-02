@@ -2,6 +2,7 @@
 
 #include "kiri_quant_passes.hpp"
 #include "../kiri_analysis.hpp"
+#include "../kiri_loop_align.hpp"
 #include "../kiri_pgo.hpp"
 #include "../kiri_solver.hpp"
 
@@ -1144,6 +1145,413 @@ public:
     }
 };
 
+// =========================================================================
+// Pass 5: Offline Graph IR Inter-Layer Loop Folding (`graph-loop-fold`)
+// =========================================================================
+
+class GraphLoopFoldPass final : public FunctionPass {
+public:
+    std::string_view name() const override { return "graph-loop-fold"; }
+
+    std::expected<PreservedAnalyses, std::string> run(IRFunction& fn, PassContext& ctx) override {
+        if (!ctx.weights) return PreservedAnalyses::all();
+        const double min_cosine = ctx.get_opt_double("min_cosine", 0.75);
+        const int max_folds = static_cast<int>(ctx.get_opt_double("max_folds", -1.0));
+        const int max_cluster_size = std::max(2, static_cast<int>(ctx.get_opt_double("max_cluster_size", 2.0)));
+        const int max_distance = std::max(1, static_cast<int>(ctx.get_opt_double("max_distance", 1.0)));
+        const bool keep_own_norms = ctx.get_opt_bool("keep_own_norms", true);
+        const bool align_gauge = ctx.get_opt_bool("align_gauge", true);
+        const bool use_centroid = ctx.get_opt_bool("centroid", false);
+        const auto protect = split_list(ctx.get_opt("protect", ""), ',');
+
+        if (max_folds == 0) return PreservedAnalyses::all();
+
+        DefUseResult du = DefUseAnalysis::compute(fn, ctx.weights, ctx.tti, ctx.workload);
+        std::unordered_set<TensorId> input_set(fn.input_ids.begin(), fn.input_ids.end());
+        std::unordered_set<TensorId> output_set(fn.output_ids.begin(), fn.output_ids.end());
+
+        struct ResBlock {
+            OpId merge_id = INVALID_ID;
+            TensorId x_tid = INVALID_ID;
+            TensorId y_tid = INVALID_ID;
+            std::vector<OpId> ordered_ops;
+            std::string signature;
+        };
+
+        std::unordered_map<OpId, size_t> op_pos;
+        for (size_t i = 0; i < fn.op_order.size(); ++i) op_pos[fn.op_order[i]] = i;
+
+        std::vector<ResBlock> blocks;
+        std::unordered_set<OpId> claimed_ops;
+
+        for (OpId oid : fn.op_order) {
+            const OpNode* merge = fn.get_op(oid);
+            if (!merge || !merge->alive || merge->inputs.size() != 2 || merge->outputs.size() != 1) continue;
+            if (merge->op != "add" && merge->op != "residual_add") continue;
+            const TensorNode* ta = fn.get_tensor(merge->inputs[0]);
+            const TensorNode* tb = fn.get_tensor(merge->inputs[1]);
+            if (!ta || !tb || ta->dtype != tb->dtype || ta->shape != tb->shape) continue;
+
+            for (int side = 0; side < (merge->op == "add" ? 2 : 1); ++side) {
+                TensorId x_tid = merge->inputs[static_cast<size_t>(side)];
+                TensorId b_tid = merge->inputs[static_cast<size_t>(1 - side)];
+                if (input_set.contains(b_tid) || du.use_count(b_tid) != 1 || output_set.contains(b_tid)) continue;
+
+                std::unordered_set<OpId> sub_ops;
+                std::unordered_set<TensorId> sub_defs;
+                std::queue<TensorId> q;
+                q.push(b_tid);
+                bool ok = true;
+                bool has_linear = false;
+                while (!q.empty() && ok) {
+                    TensorId t = q.front();
+                    q.pop();
+                    if (t == x_tid) continue;
+                    if (input_set.contains(t)) { ok = false; break; }
+                    OpId pid = du.get_producer(t);
+                    if (pid == INVALID_ID || claimed_ops.contains(pid)) { ok = false; break; }
+                    if (sub_ops.contains(pid)) continue;
+                    const OpNode* pop = fn.get_op(pid);
+                    if (!pop || !pop->alive) { ok = false; break; }
+                    if (ctx.op_reg.has_trait(pop->op, OpTraits::Stateful) ||
+                        !ctx.op_reg.has_trait(pop->op, OpTraits::Pure)) {
+                        ok = false; break;
+                    }
+                    if (op_has_protected_weight(*pop, protect)) { ok = false; break; }
+                    sub_ops.insert(pid);
+                    if (pop->op == "linear" || pop->op == "w4_linear" || pop->op == "w8_linear" ||
+                        pop->op == "e8_linear" || pop->op == "trellis_linear") {
+                        has_linear = true;
+                    }
+                    for (TensorId ot : pop->outputs) sub_defs.insert(ot);
+                    for (TensorId it : pop->inputs) {
+                        if (it != x_tid) q.push(it);
+                    }
+                }
+                if (!ok || !has_linear || sub_ops.empty()) continue;
+
+                for (TensorId dt : sub_defs) {
+                    if (dt == b_tid) continue;
+                    if (output_set.contains(dt)) { ok = false; break; }
+                    if (auto cit = du.consumers.find(dt); cit != du.consumers.end()) {
+                        for (OpId uoid : cit->second) {
+                            if (!sub_ops.contains(uoid)) { ok = false; break; }
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok) continue;
+
+                ResBlock rb;
+                rb.merge_id = oid;
+                rb.x_tid = x_tid;
+                rb.y_tid = merge->outputs[0];
+                rb.ordered_ops.assign(sub_ops.begin(), sub_ops.end());
+                std::sort(rb.ordered_ops.begin(), rb.ordered_ops.end(), [&](OpId a, OpId b) {
+                    return op_pos[a] < op_pos[b];
+                });
+
+                std::string sig;
+                for (OpId soid : rb.ordered_ops) {
+                    const OpNode* sop = fn.get_op(soid);
+                    sig += sop->op;
+                    sig += "(";
+                    for (const auto& [wslot, wkey] : sop->weights) {
+                        sig += wslot + ":";
+                        if (const auto* wt = ctx.weights->find(wkey)) {
+                            for (int64_t d : wt->shape) sig += std::to_string(d) + "x";
+                            sig += std::to_string(static_cast<int>(wt->dtype));
+                        }
+                        sig += ",";
+                    }
+                    sig += ");";
+                }
+                rb.signature = std::move(sig);
+                for (OpId soid : rb.ordered_ops) claimed_ops.insert(soid);
+                blocks.push_back(std::move(rb));
+                break;
+            }
+        }
+
+        if (blocks.size() < 2) return PreservedAnalyses::all();
+
+        auto weight_to_f32 = [](const WeightTensor* wt) -> std::vector<float> {
+            if (!wt) return {};
+            auto vals = wt->to_f64();
+            if (!vals) return {};
+            std::vector<float> out(vals->size());
+            for (size_t i = 0; i < vals->size(); ++i) out[i] = static_cast<float>((*vals)[i]);
+            return out;
+        };
+
+        auto cosine_f32 = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+            if (a.size() != b.size() || a.empty()) return 0.0;
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                double x = a[i], y = b[i];
+                dot += x * y; na += x * x; nb += y * y;
+            }
+            double den = std::sqrt(na * nb);
+            return (den > 1e-12) ? (dot / den) : 0.0;
+        };
+
+        struct PairEval {
+            size_t base_idx = 0;
+            size_t tgt_idx = 0;
+            double eff_cos = 0.0;
+            std::vector<size_t> dense_lin_idxs;
+            std::vector<std::vector<float>> aligned_weights; // parallel to dense_lin_idxs when centroid enabled
+        };
+
+        auto eval_pair = [&](size_t b_i, size_t t_i) -> PairEval {
+            PairEval pe;
+            pe.base_idx = b_i;
+            pe.tgt_idx = t_i;
+            const ResBlock& base_b = blocks[b_i];
+            const ResBlock& tgt_b = blocks[t_i];
+            if (base_b.signature != tgt_b.signature || base_b.ordered_ops.size() != tgt_b.ordered_ops.size()) {
+                return pe;
+            }
+            double cos_sum = 0.0;
+            int cos_cnt = 0;
+            std::vector<std::vector<float>> base_f32s, tgt_f32s;
+            std::vector<std::vector<int64_t>> shapes;
+            for (size_t k = 0; k < base_b.ordered_ops.size(); ++k) {
+                const OpNode* bo = fn.get_op(base_b.ordered_ops[k]);
+                const OpNode* to = fn.get_op(tgt_b.ordered_ops[k]);
+                if (!bo || !to || bo->op != "linear") continue;
+                auto b_it = bo->weights.find("weight");
+                auto t_it = to->weights.find("weight");
+                if (b_it == bo->weights.end() || t_it == to->weights.end()) continue;
+                const auto* bwt = ctx.weights->find(b_it->second);
+                const auto* twt = ctx.weights->find(t_it->second);
+                auto wb = weight_to_f32(bwt);
+                auto wt = weight_to_f32(twt);
+                if (!wb.empty() && wb.size() == wt.size() && bwt && bwt->shape.size() == 2) {
+                    cos_sum += cosine_f32(wb, wt);
+                    cos_cnt += 1;
+                    pe.dense_lin_idxs.push_back(k);
+                    base_f32s.push_back(std::move(wb));
+                    tgt_f32s.push_back(std::move(wt));
+                    shapes.push_back(bwt->shape);
+                }
+            }
+            pe.eff_cos = (cos_cnt > 0) ? (cos_sum / cos_cnt) : 0.0;
+            if (use_centroid) pe.aligned_weights = tgt_f32s;
+
+            if (align_gauge && pe.dense_lin_idxs.size() == 3 &&
+                shapes[0] == shapes[1] && shapes[0][0] == shapes[2][1] && shapes[0][1] == shapes[2][0]) {
+                const int d_ff = static_cast<int>(shapes[0][0]);
+                const int d_model = static_cast<int>(shapes[0][1]);
+                auto al = align_gated_mlp_f32(
+                    base_f32s[0].data(), base_f32s[1].data(), base_f32s[2].data(),
+                    tgt_f32s[0].data(), tgt_f32s[1].data(), tgt_f32s[2].data(),
+                    d_ff, d_model, /*allow_signed_scale=*/true
+                );
+                if (al.w_cos_after > pe.eff_cos) {
+                    pe.eff_cos = al.w_cos_after;
+                    if (use_centroid && static_cast<int>(al.perm.size()) == d_ff) {
+                        std::vector<float> a0(base_f32s[0].size()), a1(base_f32s[1].size()), a2(base_f32s[2].size());
+                        for (int r = 0; r < d_ff; ++r) {
+                            const int j = al.perm[static_cast<size_t>(r)];
+                            const float gg = al.g_gate[static_cast<size_t>(r)];
+                            const float go = al.g_out[static_cast<size_t>(r)];
+                            for (int c = 0; c < d_model; ++c) {
+                                a0[static_cast<size_t>(r) * d_model + c] = tgt_f32s[0][static_cast<size_t>(j) * d_model + c];
+                                a1[static_cast<size_t>(r) * d_model + c] = tgt_f32s[1][static_cast<size_t>(j) * d_model + c] * gg;
+                                a2[static_cast<size_t>(c) * d_ff + r] = tgt_f32s[2][static_cast<size_t>(c) * d_ff + j] * go;
+                            }
+                        }
+                        pe.aligned_weights = {std::move(a0), std::move(a1), std::move(a2)};
+                    }
+                }
+            } else if (align_gauge && pe.dense_lin_idxs.size() == 2 &&
+                       shapes[0][0] == shapes[1][1] && shapes[0][1] == shapes[1][0]) {
+                const int d_ff = static_cast<int>(shapes[0][0]);
+                const int d_model = static_cast<int>(shapes[0][1]);
+                auto perm = align_plain_ffn_f32(
+                    base_f32s[0].data(), base_f32s[1].data(),
+                    tgt_f32s[0].data(), tgt_f32s[1].data(),
+                    d_ff, d_model
+                );
+                if (static_cast<int>(perm.size()) == d_ff) {
+                    std::vector<float> a0(base_f32s[0].size()), a1(base_f32s[1].size());
+                    for (int r = 0; r < d_ff; ++r) {
+                        const int j = perm[static_cast<size_t>(r)];
+                        for (int c = 0; c < d_model; ++c) {
+                            a0[static_cast<size_t>(r) * d_model + c] = tgt_f32s[0][static_cast<size_t>(j) * d_model + c];
+                            a1[static_cast<size_t>(c) * d_ff + r] = tgt_f32s[1][static_cast<size_t>(c) * d_ff + j];
+                        }
+                    }
+                    double c_after = 0.5 * (cosine_f32(base_f32s[0], a0) + cosine_f32(base_f32s[1], a1));
+                    if (c_after > pe.eff_cos) {
+                        pe.eff_cos = c_after;
+                        if (use_centroid) pe.aligned_weights = {std::move(a0), std::move(a1)};
+                    }
+                }
+            } else if (align_gauge && pe.dense_lin_idxs.size() == 4 &&
+                       shapes[1] == shapes[2] && shapes[0][1] == shapes[1][1] &&
+                       shapes[0][0] == shapes[3][1] && shapes[0][0] % shapes[1][0] == 0) {
+                const int q_dim = static_cast<int>(shapes[0][0]);
+                const int kv_dim = static_cast<int>(shapes[1][0]);
+                const int d_in = static_cast<int>(shapes[0][1]);
+                const int d_out = static_cast<int>(shapes[3][0]);
+                int head_dim = 0;
+                for (int cand_dh : {128, 64, 32, 16, 8}) {
+                    if (kv_dim % cand_dh == 0 && q_dim % cand_dh == 0 && (kv_dim / cand_dh) >= 2) {
+                        head_dim = cand_dh;
+                        break;
+                    }
+                }
+                if (head_dim > 0) {
+                    const int nq = q_dim / head_dim;
+                    const int nkv = kv_dim / head_dim;
+                    auto al = align_attention_qkv_o_f32(
+                        base_f32s[0].data(), base_f32s[1].data(), base_f32s[2].data(), base_f32s[3].data(),
+                        tgt_f32s[0].data(), tgt_f32s[1].data(), tgt_f32s[2].data(), tgt_f32s[3].data(),
+                        nq, nkv, head_dim, d_in, d_out
+                    );
+                    if (al.w_cos_after > pe.eff_cos) {
+                        pe.eff_cos = al.w_cos_after;
+                        if (use_centroid && static_cast<int>(al.q_perm.size()) == nq && static_cast<int>(al.kv_perm.size()) == nkv) {
+                            std::vector<float> aq(base_f32s[0].size()), ak(base_f32s[1].size()),
+                                               av(base_f32s[2].size()), ao(base_f32s[3].size());
+                            const size_t hd_in = static_cast<size_t>(head_dim) * d_in;
+                            for (int h = 0; h < nq; ++h) {
+                                const int ht = al.q_perm[static_cast<size_t>(h)];
+                                std::copy_n(tgt_f32s[0].data() + static_cast<size_t>(ht) * hd_in, hd_in,
+                                            aq.data() + static_cast<size_t>(h) * hd_in);
+                                for (int r = 0; r < d_out; ++r) {
+                                    std::copy_n(tgt_f32s[3].data() + static_cast<size_t>(r) * q_dim + static_cast<size_t>(ht) * head_dim,
+                                                head_dim,
+                                                ao.data() + static_cast<size_t>(r) * q_dim + static_cast<size_t>(h) * head_dim);
+                                }
+                            }
+                            for (int h = 0; h < nkv; ++h) {
+                                const int ht = al.kv_perm[static_cast<size_t>(h)];
+                                std::copy_n(tgt_f32s[1].data() + static_cast<size_t>(ht) * hd_in, hd_in,
+                                            ak.data() + static_cast<size_t>(h) * hd_in);
+                                std::copy_n(tgt_f32s[2].data() + static_cast<size_t>(ht) * hd_in, hd_in,
+                                            av.data() + static_cast<size_t>(h) * hd_in);
+                            }
+                            pe.aligned_weights = {std::move(aq), std::move(ak), std::move(av), std::move(ao)};
+                        }
+                    }
+                }
+            }
+            return pe;
+        };
+
+        std::vector<PairEval> candidates;
+        for (size_t b_i = 0; b_i < blocks.size(); ++b_i) {
+            const size_t t_end = std::min(blocks.size(), b_i + static_cast<size_t>(max_distance) + 1);
+            for (size_t t_i = b_i + 1; t_i < t_end; ++t_i) {
+                if (blocks[b_i].signature != blocks[t_i].signature) continue;
+                auto pe = eval_pair(b_i, t_i);
+                if (pe.eff_cos >= min_cosine) candidates.push_back(std::move(pe));
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const PairEval& a, const PairEval& b) {
+            if (a.eff_cos != b.eff_cos) return a.eff_cos > b.eff_cos;
+            const size_t da = a.tgt_idx - a.base_idx;
+            const size_t db = b.tgt_idx - b.base_idx;
+            if (da != db) return da < db;
+            if (a.base_idx != b.base_idx) return a.base_idx < b.base_idx;
+            return a.tgt_idx < b.tgt_idx;
+        });
+
+        bool changed = false;
+        int folded_count = 0;
+        std::unordered_set<size_t> folded_targets;
+        std::unordered_set<size_t> bases_used;
+        std::unordered_map<size_t, std::vector<PairEval>> cluster_followers;
+
+        for (auto& pe : candidates) {
+            if (max_folds > 0 && folded_count >= max_folds) break;
+            if (folded_targets.contains(pe.tgt_idx) || bases_used.contains(pe.tgt_idx)) continue;
+            if (folded_targets.contains(pe.base_idx)) continue;
+            auto& fls = cluster_followers[pe.base_idx];
+            if (static_cast<int>(fls.size()) >= max_cluster_size - 1) continue;
+            folded_targets.insert(pe.tgt_idx);
+            bases_used.insert(pe.base_idx);
+            fls.push_back(std::move(pe));
+            folded_count += 1;
+        }
+
+        for (const auto& [b_i, fls] : cluster_followers) {
+            if (fls.empty()) continue;
+            const ResBlock& base_b = blocks[b_i];
+
+            // Optional Centroid merge: replace base linear weights with mean of base + aligned followers
+            if (use_centroid && !fls[0].dense_lin_idxs.empty()) {
+                const auto& lin_idxs = fls[0].dense_lin_idxs;
+                const double inv_n = 1.0 / static_cast<double>(1 + fls.size());
+                for (size_t li = 0; li < lin_idxs.size(); ++li) {
+                    const OpNode* bo = fn.get_op(base_b.ordered_ops[lin_idxs[li]]);
+                    if (!bo) continue;
+                    auto b_it = bo->weights.find("weight");
+                    if (b_it == bo->weights.end()) continue;
+                    auto wit = ctx.weights->tensors.find(b_it->second);
+                    if (wit == ctx.weights->tensors.end()) continue;
+                    WeightTensor* bwt = &wit->second;
+                    auto acc_opt = bwt->to_f64();
+                    if (!acc_opt) continue;
+                    auto& acc = *acc_opt;
+                    bool all_ok = true;
+                    for (const auto& pe : fls) {
+                        if (li >= pe.aligned_weights.size() || pe.aligned_weights[li].size() != acc.size()) {
+                            all_ok = false;
+                            break;
+                        }
+                        for (size_t e = 0; e < acc.size(); ++e) {
+                            acc[e] += static_cast<double>(pe.aligned_weights[li][e]);
+                        }
+                    }
+                    if (!all_ok) continue;
+                    for (double& v : acc) v *= inv_n;
+                    if (auto new_wt = WeightTensor::from_f64(acc, bwt->shape, bwt->dtype)) {
+                        *bwt = std::move(*new_wt);
+                    }
+                }
+            }
+
+            for (const auto& pe : fls) {
+                const ResBlock& tgt_b = blocks[pe.tgt_idx];
+                int64_t bytes_saved = 0;
+                bool rewrote_any = false;
+                for (size_t k = 0; k < base_b.ordered_ops.size(); ++k) {
+                    const OpNode* bo = fn.get_op(base_b.ordered_ops[k]);
+                    OpNode* to = fn.get_op(tgt_b.ordered_ops[k]);
+                    if (!bo || !to) continue;
+                    if (keep_own_norms && ctx.op_reg.has_trait(to->op, OpTraits::NormLike)) continue;
+                    for (const auto& [slot, b_wkey] : bo->weights) {
+                        auto tit = to->weights.find(slot);
+                        if (tit != to->weights.end() && tit->second != b_wkey) {
+                            if (const auto* tw = ctx.weights->find(tit->second)) {
+                                bytes_saved += static_cast<int64_t>(tw->nbytes());
+                            }
+                            tit->second = b_wkey;
+                            rewrote_any = true;
+                        }
+                    }
+                }
+                if (rewrote_any) {
+                    changed = true;
+                    ctx.remarks.push_back(PassRemark{
+                        RemarkKind::Applied, "graph-loop-fold", fn.name, tgt_b.merge_id, "loop_fold",
+                        "folded isomorphic block " + std::to_string(pe.tgt_idx) + " onto base " +
+                            std::to_string(pe.base_idx) + " (cos=" + std::to_string(pe.eff_cos) +
+                            (use_centroid ? ", centroid" : "") + ")",
+                        0.0, -bytes_saved
+                    });
+                }
+            }
+        }
+
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
 } // namespace
 
 void register_vertical_passes(PassRegistry& pass_reg) {
@@ -1159,6 +1567,9 @@ void register_vertical_passes(PassRegistry& pass_reg) {
     pass_reg.register_function_pass<GraphBlockBypassPass>(
         {"graph-block-bypass", {"depth-bypass", "subblock-bypass"}, PassPhase::Structural,
          "Graph IR direct Depth / Sub-block Bypass (zero / const) guided by PGO", false, 2});
+    pass_reg.register_function_pass<GraphLoopFoldPass>(
+        {"graph-loop-fold", {"loop-fold", "inter-layer-loop-fold"}, PassPhase::Structural,
+         "Automatic isomorphic residual block detection, gauge alignment, and inter-layer weight loop folding", false, 2});
 }
 
 } // namespace kiri::compiler

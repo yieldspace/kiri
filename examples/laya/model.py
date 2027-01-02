@@ -274,7 +274,7 @@ class LayaHeadLayer(nn.Module):
     """Explicit Pre-LN TransformerEncoderLayer (ReLU FFN) matching `nn.TransformerEncoderLayer`.
 
     Uses plain `nn.Linear` + `nn.LayerNorm` + `F.scaled_dot_product_attention` so KIRI
-    quantization and Graph IR v2 tracing work natively without `nn.MultiheadAttention`.
+    quantization and Graph IR tracing work natively without `nn.MultiheadAttention`.
     """
 
     def __init__(self, hidden_size: int = 1024, num_heads: int = 16, ffn_dim: int = 4096, norm_eps: float = 1e-5) -> None:

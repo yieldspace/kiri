@@ -247,126 +247,172 @@ def allocate_hardware_budget(
         mu = float("inf")
         lower_bound = sum(pc.distortions[0] for pc in pareto_curves)
     else:
-        # Bracket binary search cleanly using maximum hull slope
-        max_slope = 1e-12
-        for pc, hull in zip(pareto_curves, hulls):
-            for a, b in zip(hull[:-1], hull[1:]):
-                dc = pc.params[b] - pc.params[a]
-                dd = pc.distortions[a] - pc.distortions[b]
-                if dc > 0.0 and dd > 0.0:
-                    max_slope = max(max_slope, dd / dc)
+        # Delegate core RD Lagrangian + greedy fill + swap repair to C++23 `kiri_solver.cpp`
+        # (single source of truth per AGENTS.md); fall back to pure Python if native lib absent.
+        native_solved = False
+        try:
+            from kiri.optimizer.native_engine import find_native_optimizer_lib, solve_rd
 
-        def eval_mu(mu_val: float) -> Tuple[List[int], float, float]:
-            chosen: List[int] = []
-            tot_c = 0.0
-            dual_sum = 0.0
+            if find_native_optimizer_lib() is not None:
+                native_sites = [
+                    {
+                        "name": pc.name,
+                        "weight": 1.0,
+                        "options": [
+                            {
+                                "option_id": str(idx),
+                                "pass_name": "rd",
+                                "cost_bytes": float(pc.params[idx]),
+                                "cost_latency_us": float(pc.params[idx]),
+                                "distortion": float(pc.distortions[idx]),
+                            }
+                            for idx in range(len(pc.params))
+                        ],
+                    }
+                    for pc in pareto_curves
+                ]
+                sol = solve_rd(
+                    native_sites,
+                    objective="size",
+                    budget_cost=b_cost,
+                    max_distortion=-1.0,
+                    refine_local=True,
+                    enable_swap_repair=enable_swap_repair,
+                    max_swap_iters=max_swap_iters,
+                    max_bisect_iters=max_iter,
+                    exact_int_cost=use_exact_int_cmp or is_exact_int,
+                    strict_zero_budget=True,
+                )
+                sel_ids = sol.get("selected_option_ids", {})
+                if len(sel_ids) == len(pareto_curves):
+                    sel = [int(sel_ids[pc.name]) for pc in pareto_curves]
+                    mu = float(sol.get("lagrange_mu", 0.0))
+                    lower_bound = float(sol.get("lower_bound", 0.0))
+                    native_solved = True
+        except Exception:
+            native_solved = False
+
+        if not native_solved:
+            # Pure-Python fallback when libkiri_optimizer is unavailable
+            max_slope = 1e-12
             for pc, hull in zip(pareto_curves, hulls):
-                best_i = hull[0]
-                best_val = pc.distortions[best_i] + mu_val * pc.params[best_i]
-                for idx in hull[1:]:
-                    val = pc.distortions[idx] + mu_val * pc.params[idx]
-                    if val < best_val:
-                        best_val = val
-                        best_i = idx
-                chosen.append(best_i)
-                tot_c += pc.params[best_i]
-                dual_sum += best_val
-            g_mu = dual_sum - mu_val * b_cost
-            return chosen, tot_c, g_mu
+                for a, b in zip(hull[:-1], hull[1:]):
+                    dc = pc.params[b] - pc.params[a]
+                    dd = pc.distortions[a] - pc.distortions[b]
+                    if dc > 0.0 and dd > 0.0:
+                        max_slope = max(max_slope, dd / dc)
 
-        # Check mu = 0 first
-        sel0, tot0, g0 = eval_mu(0.0)
-        best_lb = g0
-        if tot0 <= b_cost + tol:
-            sel = sel0
-            mu = 0.0
-        else:
-            lo = 0.0
-            hi = max_slope * 2.0 + 1e-9
-            sel_hi, tot_hi, g_hi = eval_mu(hi)
-            while tot_hi > b_cost + tol and hi < 1e30:
-                hi *= 4.0
+            def eval_mu(mu_val: float) -> Tuple[List[int], float, float]:
+                chosen: List[int] = []
+                tot_c = 0.0
+                dual_sum = 0.0
+                for pc, hull in zip(pareto_curves, hulls):
+                    best_i = hull[0]
+                    best_val = pc.distortions[best_i] + mu_val * pc.params[best_i]
+                    for idx in hull[1:]:
+                        val = pc.distortions[idx] + mu_val * pc.params[idx]
+                        if val < best_val:
+                            best_val = val
+                            best_i = idx
+                    chosen.append(best_i)
+                    tot_c += pc.params[best_i]
+                    dual_sum += best_val
+                g_mu = dual_sum - mu_val * b_cost
+                return chosen, tot_c, g_mu
+
+            # Check mu = 0 first
+            sel0, tot0, g0 = eval_mu(0.0)
+            best_lb = g0
+            if tot0 <= b_cost + tol:
+                sel = sel0
+                mu = 0.0
+            else:
+                lo = 0.0
+                hi = max_slope * 2.0 + 1e-9
                 sel_hi, tot_hi, g_hi = eval_mu(hi)
-            best_lb = max(best_lb, g_hi)
-            sel = sel_hi
-            for _ in range(max_iter):
-                mid = 0.5 * (lo + hi)
-                cand, tot_c, g_mid = eval_mu(mid)
-                if g_mid > best_lb:
-                    best_lb = g_mid
-                if tot_c > b_cost + tol:
-                    lo = mid
-                else:
-                    hi = mid
-                    sel = cand
-                if hi - lo <= 1e-15 * max(1.0, hi):
+                while tot_hi > b_cost + tol and hi < 1e30:
+                    hi *= 4.0
+                    sel_hi, tot_hi, g_hi = eval_mu(hi)
+                best_lb = max(best_lb, g_hi)
+                sel = sel_hi
+                for _ in range(max_iter):
+                    mid = 0.5 * (lo + hi)
+                    cand, tot_c, g_mid = eval_mu(mid)
+                    if g_mid > best_lb:
+                        best_lb = g_mid
+                    if tot_c > b_cost + tol:
+                        lo = mid
+                    else:
+                        hi = mid
+                        sel = cand
+                    if hi - lo <= 1e-15 * max(1.0, hi):
+                        break
+                mu = hi
+
+            # Stage 1: Greedy discrete upward fill over ALL Pareto points
+            tot_c = sum(pc.params[i] for pc, i in zip(pareto_curves, sel))
+            while True:
+                best_gain = 0.0
+                best_move: Optional[Tuple[int, int]] = None
+                for s_idx, (pc, cur_i) in enumerate(zip(pareto_curves, sel)):
+                    c_cur = pc.params[cur_i]
+                    d_cur = pc.distortions[cur_i]
+                    for nxt_i in range(cur_i + 1, len(pc.params)):
+                        dc = pc.params[nxt_i] - c_cur
+                        if dc <= 0.0 or tot_c + dc > b_cost + tol:
+                            continue
+                        dd = d_cur - pc.distortions[nxt_i]
+                        if dd <= 0.0:
+                            continue
+                        gain = dd / dc
+                        if gain > best_gain:
+                            best_gain = gain
+                            best_move = (s_idx, nxt_i)
+                if best_move is None:
                     break
-            mu = hi
+                s_idx, nxt_i = best_move
+                tot_c += pareto_curves[s_idx].params[nxt_i] - pareto_curves[s_idx].params[sel[s_idx]]
+                sel[s_idx] = nxt_i
 
-        # Stage 1: Greedy discrete upward fill over ALL Pareto points
-        tot_c = sum(pc.params[i] for pc, i in zip(pareto_curves, sel))
-        while True:
-            best_gain = 0.0
-            best_move: Optional[Tuple[int, int]] = None
-            for s_idx, (pc, cur_i) in enumerate(zip(pareto_curves, sel)):
-                c_cur = pc.params[cur_i]
-                d_cur = pc.distortions[cur_i]
-                for nxt_i in range(cur_i + 1, len(pc.params)):
-                    dc = pc.params[nxt_i] - c_cur
-                    if dc <= 0.0 or tot_c + dc > b_cost + tol:
-                        continue
-                    dd = d_cur - pc.distortions[nxt_i]
-                    if dd <= 0.0:
-                        continue
-                    gain = dd / dc
-                    if gain > best_gain:
-                        best_gain = gain
-                        best_move = (s_idx, nxt_i)
-            if best_move is None:
-                break
-            s_idx, nxt_i = best_move
-            tot_c += pareto_curves[s_idx].params[nxt_i] - pareto_curves[s_idx].params[sel[s_idx]]
-            sel[s_idx] = nxt_i
+            # Stage 2: Bounded 1-for-1 swap repair across ALL Pareto points
+            if enable_swap_repair and len(pareto_curves) >= 2:
+                total_opts = sum(len(pc.params) for pc in pareto_curves)
+                win = None if total_opts <= 1200 else 8
+                for _ in range(max_swap_iters):
+                    best_dd = -1e-12
+                    best_swap: Optional[Tuple[int, int, int, int]] = None
+                    for a_idx, (pc_a, cur_a) in enumerate(zip(pareto_curves, sel)):
+                        if cur_a == 0:
+                            continue
+                        c_a, d_a = pc_a.params[cur_a], pc_a.distortions[cur_a]
+                        a_start = 0 if win is None else max(0, cur_a - win)
+                        for dn_a in range(a_start, cur_a):
+                            freed = c_a - pc_a.params[dn_a]
+                            loss_a = pc_a.distortions[dn_a] - d_a
+                            slack = (b_cost - tot_c) + freed
+                            for b_idx, (pc_b, cur_b) in enumerate(zip(pareto_curves, sel)):
+                                if b_idx == a_idx or cur_b + 1 >= len(pc_b.params):
+                                    continue
+                                c_b, d_b = pc_b.params[cur_b], pc_b.distortions[cur_b]
+                                b_end = len(pc_b.params) if win is None else min(len(pc_b.params), cur_b + 1 + win)
+                                for up_b in range(cur_b + 1, b_end):
+                                    need = pc_b.params[up_b] - c_b
+                                    if need > slack + tol:
+                                        break  # Pareto costs strictly increase
+                                    gain_b = pc_b.distortions[up_b] - d_b  # negative
+                                    net_dd = loss_a + gain_b
+                                    if net_dd < best_dd:
+                                        best_dd = net_dd
+                                        best_swap = (a_idx, dn_a, b_idx, up_b)
+                    if best_swap is None:
+                        break
+                    a_idx, dn_a, b_idx, up_b = best_swap
+                    tot_c += (pareto_curves[a_idx].params[dn_a] - pareto_curves[a_idx].params[sel[a_idx]])
+                    tot_c += (pareto_curves[b_idx].params[up_b] - pareto_curves[b_idx].params[sel[b_idx]])
+                    sel[a_idx] = dn_a
+                    sel[b_idx] = up_b
 
-        # Stage 2: Bounded 1-for-1 swap repair across ALL Pareto points
-        if enable_swap_repair and len(pareto_curves) >= 2:
-            total_opts = sum(len(pc.params) for pc in pareto_curves)
-            win = None if total_opts <= 1200 else 8
-            for _ in range(max_swap_iters):
-                best_dd = -1e-12
-                best_swap: Optional[Tuple[int, int, int, int]] = None
-                for a_idx, (pc_a, cur_a) in enumerate(zip(pareto_curves, sel)):
-                    if cur_a == 0:
-                        continue
-                    c_a, d_a = pc_a.params[cur_a], pc_a.distortions[cur_a]
-                    a_start = 0 if win is None else max(0, cur_a - win)
-                    for dn_a in range(a_start, cur_a):
-                        freed = c_a - pc_a.params[dn_a]
-                        loss_a = pc_a.distortions[dn_a] - d_a
-                        slack = (b_cost - tot_c) + freed
-                        for b_idx, (pc_b, cur_b) in enumerate(zip(pareto_curves, sel)):
-                            if b_idx == a_idx or cur_b + 1 >= len(pc_b.params):
-                                continue
-                            c_b, d_b = pc_b.params[cur_b], pc_b.distortions[cur_b]
-                            b_end = len(pc_b.params) if win is None else min(len(pc_b.params), cur_b + 1 + win)
-                            for up_b in range(cur_b + 1, b_end):
-                                need = pc_b.params[up_b] - c_b
-                                if need > slack + tol:
-                                    break  # Pareto costs strictly increase
-                                gain_b = pc_b.distortions[up_b] - d_b  # negative
-                                net_dd = loss_a + gain_b
-                                if net_dd < best_dd:
-                                    best_dd = net_dd
-                                    best_swap = (a_idx, dn_a, b_idx, up_b)
-                if best_swap is None:
-                    break
-                a_idx, dn_a, b_idx, up_b = best_swap
-                tot_c += (pareto_curves[a_idx].params[dn_a] - pareto_curves[a_idx].params[sel[a_idx]])
-                tot_c += (pareto_curves[b_idx].params[up_b] - pareto_curves[b_idx].params[sel[b_idx]])
-                sel[a_idx] = dn_a
-                sel[b_idx] = up_b
-
-        lower_bound = best_lb
+            lower_bound = best_lb
 
     choices = {pc.name: pc.choices[i] for pc, i in zip(pareto_curves, sel)}
     cost_by_site = {pc.name: _maybe_int(pc.params[i], is_params) for pc, i in zip(pareto_curves, sel)}
@@ -410,26 +456,4 @@ def allocate_budget(
         max_iter=max_iter,
         strict_budget=strict_budget,
         enable_swap_repair=enable_swap_repair,
-    )
-
-
-def solve_multi_pass_rd(
-    sites: Sequence[Dict[str, object]],
-    *,
-    objective: str = "latency",
-    budget_cost: float = 0.0,
-    max_distortion: float = -1.0,
-    refine_local: bool = True,
-    max_bisect_iters: int = 80,
-) -> Dict[str, object]:
-    """Delegate global multi-pass Lagrangian + coordinate-refinement RD solve to C++23 `libkiri_optimizer`."""
-    from kiri.optimizer.native_engine import solve_rd
-
-    return solve_rd(
-        list(sites),
-        objective=objective,
-        budget_cost=budget_cost,
-        max_distortion=max_distortion,
-        refine_local=refine_local,
-        max_bisect_iters=max_bisect_iters,
     )

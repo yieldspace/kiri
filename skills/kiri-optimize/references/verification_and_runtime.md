@@ -67,11 +67,12 @@ kiri bench bundle_out --device auto --generate 64 --prompt 1,2,3,4
 
 Look for `total_cpu_fallback_ops` (should be `0` or minimal on GPU/Metal targets) and `total_arena_bytes` (confirm static arena fits comfortably within target RAM/VRAM).
 
-For `trellis_linear` (KIRI-Trellis v1 `ih4`), native Graph IR parity (`< 1e-4f` vs CPU) and hardware acceleration are supported on:
-- **CPU**: NEON (`vfmaq_f32` FP32 path) / AVX2 / scalar fallback.
+For `trellis_linear` (KIRI-Trellis `ih4`), native Graph IR parity (`< 1e-4f` vs CPU) and hardware acceleration are supported on:
+- **CPU / Rust / WASM**: NEON (`vfmaq_f32` FP32 path) / AVX2 / WASM-SIMD128 / scalar fallback, exposed in C11 (`kiri_cpu_trellis_*`), Python (`Session`), and Rust (`trellis_dequant_rows_f32`, `trellis_linear_f32`, `fwht_trellis_linear_f32`, `KiriSession`).
 - **Apple Metal**: `simdgroup_float8x8` Trellis GEMM (`M >= 16`).
 - **CUDA**: warp-level split-K Tensor Core MMA (`BM=16, BN=16, BK=16`, zero K-loop barriers, zero shared weight memory) for `M >= 16` (`(tile_n & 15) == 0`, `(group_size & 15) == 0`, `group_size >= 16`).
-- **C++23 `SharedFwhtPass`**: hoists `shared_fwht` across sibling `e8_linear` and `trellis_linear` ops sharing the same input tensor (automatically skips ops with CSR sparse outliers `sp_row_ptr` / `sp_vals`).
+- **Browser WebGPU**: Core WGSL `trellis_linear` compute shader (`codebook_mode='ih4'`, standard/FWHT + `uint8_row` scales; graphs with `gauss_inv`, `col_perm`, or CSR sparse outliers fall back cleanly to WASM).
+- **C++23 `SharedFwhtPass` & `GraphQuantizePass`**: `graph-quantize<mode=trellis_1p0..trellis_3p0>` encodes Col-Trellis natively in `libkiri_optimizer`, and `SharedFwhtPass` hoists `shared_fwht` across sibling `e8_linear` and `trellis_linear` ops sharing the same input tensor (automatically skips ops with CSR sparse outliers `sp_row_ptr` / `sp_vals`).
 
 ---
 
@@ -79,20 +80,53 @@ For `trellis_linear` (KIRI-Trellis v1 `ih4`), native Graph IR parity (`< 1e-4f` 
 
 | Symptom | Likely Cause | Action / Lever |
 |---|---|---|
-| Sudden global accuracy collapse, `NaN`, or `inf` | Unprotected FP16 overflow, bad calibration stats, or broken custom graph op | Disable `--fp16` to isolate; inspect input/output ranges; check `--calib` covers representative inputs; rerun with `--verify-each` |
-| `ValueError: Unsupported quantization mode ...` | Passing a removed legacy alias (`trellis_1p5`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`, etc.) | Switch to canonical names: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit` (Col-Trellis for `nn.Linear`, E8 for embeddings), `e8-1bit`..`e8-3bit` (explicit E8), `4bit`, `8bit`, `fp16`, `keep`, or `zipf_*` |
+| Sudden global accuracy collapse, `NaN`, or `inf` | Unprotected FP16 overflow, bad calibration stats, or broken custom graph op | Disable `--auto-fp16` to isolate; inspect input/output ranges; check `--calibration-data` covers representative inputs; rerun with `--verify-each` |
+| `ValueError: Unsupported quantization mode ...` | Passing a removed alias (`trellis_1p5`, `trellis-1.5bit`, `t1.5bit`, `e8_1p5`, `w4`, `w8`, etc.) | Switch to canonical names: `1bit`, `1.5bit`, `2bit`, `2.5bit`, `3bit` (Col-Trellis for `nn.Linear`, E8 for embeddings), `e8-1bit`..`e8-3bit` (explicit E8), `4bit`, `8bit`, `fp16`, `keep`, or `zipf_*` |
 | Poor mean KL/agreement at `1bit`–`1.5bit` (even with `lrq_rank`) | Uniform rate allocation wasting bits on insensitive layers, forward-only Hessian bias, or uniform `lrq_rank` overfitting small calibration data | Run `Recipe.quantize(budget_like_mode=..., fisher_fn=..., fisher_mode="kl_gn")` (pure Col-Trellis ladder `1bit`..`2.5bit`) and `asymmetric_blocks=...` before applying `lrq_rank`; keep `lrq_rank` selective for high-outlier layers |
-| Moderate accuracy loss across all outputs | Default bit budget too tight for error-amplifying layers | Raise precision on sensitive layers via `--layer-rules` (e.g. `4bit`/`8bit`); lower `--group-size` from `128` to `64`; add `--residual-rank` on `1bit`–`3bit` layers |
+| Moderate accuracy loss across all outputs | Default bit budget too tight for error-amplifying layers | Raise precision on sensitive layers via `--layer-rules` (e.g. `4bit`/`8bit`); lower `--group-size` from `128` to `64`; add `--low-rank-residual` on `1bit`–`3bit` layers |
 | Errors concentrated in one stage of a multi-stage model | Upstream quantization shift or one starved stage | Quantize upstream → downstream using actual quantized upstream activations; protect boundary/output layers with `--protect` or `4bit`/`fp16` |
-| `polish_model` prints no `*` improvements (rolls back to `val_init`) | `lr` / `scale_lr_mult` too large for tightly spaced scales, noisy mini-batch loss, or validation mismatch | Lower `lr` (e.g. `5e-5`–`1e-4`), reduce `scale_lr_mult` (`1.5`–`2.5`), increase `grad_accum` (`8`+), and verify `val_fn` is deterministic and held out |
+| `polish_model` prints no `*` improvements (rolls back to `val_init`) | `lr` / `scale_lr_mult` too large for tightly spaced scales, noisy mini-batch loss, or validation mismatch | Lower `lr` (e.g. `5e-5`–`1e-4`), reduce `scale_lr_mult` (`1.5`–`2.5`), use `lrq_lr_mult=0.25` for INT4/INT8 LRQ, add hidden-state KD (`composite_kd_loss`), increase `grad_accum` (`8`+), and verify `val_fn` is deterministic and disjoint from calibration |
 | Proxy MSE looks fine, but perceived quality drops (e.g. dull/muffled audio) | Uniform MSE under-weights high-frequency or perceptually sensitive directions | Inspect band energy with `kiri.spectral_band_report(ref_wav, pred_wav, sr=...)`; switch polish objective to `kiri.hf_mr_stft_loss` and/or `kiri.compute_jacobian_metric` |
-| Bundle much larger than expected | Duplicate shared weights, `f16` scales instead of `uint8_row`, or large unquantized embeddings/heads | Check `physical_size_breakdown(model)` and safetensors keys; set `--scale-quant uint8_row`; set `--embed-precision`; lower `--min-quant-params` if many medium-small layers were skipped |
-| High latency despite small weight file | Decode overhead on compute-bound batches, unfused siblings, or excessive CPU fallbacks | Pass `--batch-size` matching real usage; enable `--fuse-siblings` / `--optimize-conv`; promote hot compute-bound layers to `4bit`/`8bit`/`fp16`; check `total_cpu_fallback_ops` |
+| Bundle much larger than expected | Duplicate shared weights, `fp16` scales instead of `compact`, or large unquantized embeddings/heads | Check `physical_size_breakdown(model)` and safetensors keys; set `--scale-format compact`; set `--embedding-precision`; lower `--min-layer-size` if many medium-small layers were skipped |
+| High latency despite small weight file | Decode overhead on compute-bound batches, unfused siblings, or excessive CPU fallbacks | Pass `--batch-size` matching real usage; enable `--merge-parallel-linears` / `--conv1x1-to-linear`; promote hot compute-bound layers to `4bit`/`8bit`/`fp16`; check `total_cpu_fallback_ops` |
 | High peak memory (`total_arena_bytes`) | Overly generous `max_dims` on dynamic axes | Tighten `max_dims` in `kiri.GraphFn` to actual deployment limits and use `-O Os` / `-O Oz` |
 
 ---
 
-## 4. Export & Target Backend Checklist
+## 4. Export Format, Tracing & Target Backend Checklist
+
+### Canonical Export Directory Layout & Formats
+
+Choose the export artifact format based on the target consumer:
+
+| Artifact Format | Files Emitted | Produced By | Target Consumer |
+|---|---|---|---|
+| **KIRI Graph IR Bundle** *(canonical default)* | `kiri_graph.json` (`functions` + `pipeline` + `metadata`) + `model.safetensors` (+ optional `extra_files`) | `Recipe.export(...)`, `kiri build`, `kiri_runtime.export_kiri_bundle(...)`, `kiri opt` | Zero-PyTorch `kiri-runtime` (`Session` on CPU / CUDA / Metal / WASM / WebGPU) and `kiri opt` / `kiri run` / `kiri bench` |
+| **External Runtime** | `*.onnx` / `*.mlpackage` | `kiri export <recipe_or_file> --format onnx\|coreml` | ONNX Runtime or Apple CoreML (outside `kiri-runtime`) |
+
+#### Standard KIRI Graph IR Bundle Directory
+
+```text
+bundle_out/
+├── kiri_graph.json      # KIRI Graph IR schema (exact filename required)
+├── model.safetensors    # Single deduplicated weight archive (exact filename required)
+├── tokenizer.json       # Optional runtime assets passed via extra_files={...}
+└── config.json          # Optional model/task config if needed by host app
+```
+
+What belongs where inside a KIRI Graph IR bundle:
+
+- **`kiri_graph.json`**:
+  - Top-level keys: `format` (`"kiri_graph_ir"`), `version` (`2`), `name`, `default_function`, `functions`, `pipeline`, `metadata`.
+  - Each entry in `functions` stores its own static-arena plan, `inputs`/`outputs`, `dynamic_axes`/`max_dims`, `preferred_backend` (`"auto" | "webgpu" | "cpu"`), and `ops` whose `weights` slots reference keys in `model.safetensors`.
+  - Put declarative execution wiring (`{"type": "single" | "autoregressive" | "tdt_greedy" | "rnnt_greedy" | "streaming_cached", ...}`) in `pipeline`, and small model/task parameters (e.g. `sample_rate`, `eos_token_id`, `class_labels`, `adapter`) in `metadata`.
+- **`model.safetensors`**:
+  - Single file memory-mapped zero-copy **once** across all functions in the bundle.
+  - Shared/tied tensors (tied `embed`/`lm_head`, `CrossResidual` bases, `SharedLoopBlock` / `SharedLoopSubBlock` / `QuantizedLowRankLinear` bases, shared FWHT signs) are deduplicated by storage pointer during export and stored **once**; unreferenced weights from folding passes are pruned automatically.
+  - Keep quantized buffers in their compact native dtypes (`U8`/`I8` codes, `U8` `.scales` + `F16` `.scale_row` under `scale_quant="uint8_row"`).
+- **`extra_files`**:
+  - Pass companion non-weight files (e.g. `tokenizer.json`, `vocab.json`, `labels.json`) via `extra_files={"tokenizer.json": ...}` in `Recipe.export(...)` / `export_kiri_bundle(...)` so the bundle directory is completely self-contained.
+- **Do not rename** `kiri_graph.json` or `model.safetensors` — `Session`, `kiri opt`, `kiri run`, `kiri info`, and `kiri bench` all resolve those exact filenames when given a bundle directory.
 
 ### Graph IR Tracing Rules
 

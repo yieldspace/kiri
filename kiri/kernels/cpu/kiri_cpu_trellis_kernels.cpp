@@ -37,6 +37,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define KIRI_TRELLIS_NEON 1
+#elif defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define KIRI_TRELLIS_AVX2 1
+#endif
+
 namespace {
 
 inline uint32_t trellis_hash32(uint32_t x, uint32_t seed) noexcept {
@@ -165,6 +173,442 @@ inline int resolve_num_threads(int requested, int work_items) noexcept {
     return std::max(1, std::min(nt, work_items));
 }
 
+// ---------------------------------------------------------------------------
+// High-Throughput SIMD Viterbi Step (b-Contiguous Transposed LUT)
+//
+// For state_bits >= k_bits, decompose:
+//   s_next = (b << rem_bits) | q,   b in [0, branch), q in [0, Q)
+//   s_prev = (q << k_bits)  | low,  low in [0, branch)
+//   w      = (b << state_bits) | s_prev
+//
+// Transposed LUT layout: lut0_t[s_prev * branch + b] = lut0[w].
+// For fixed (q, low), ALL `branch` values of `b` share the exact same scalar
+// `prev_cost[s_prev]`, eliminating gather loads and horizontal reductions.
+// ---------------------------------------------------------------------------
+
+template <bool Has1>
+inline void viterbi_step_transposed_simd(
+    const float* __restrict__ prev_cost,
+    float* __restrict__ cur_cost,
+    uint8_t* __restrict__ bp,
+    const float* __restrict__ lut0_t,
+    const float* __restrict__ lut1_t,
+    int Q,
+    int branch,
+    int k_bits,
+    float a0,
+    float w0,
+    float a1,
+    float w1
+) noexcept {
+    const float nw0 = -w0;
+    const float nw1 = -w1;
+
+#if defined(KIRI_TRELLIS_NEON)
+    const float32x4_t va0 = vdupq_n_f32(a0);
+    const float32x4_t vnw0 = vdupq_n_f32(nw0);
+    const float32x4_t va1 = vdupq_n_f32(a1);
+    const float32x4_t vnw1 = vdupq_n_f32(nw1);
+
+    if (branch == 4) {
+        int q = 0;
+        for (; q + 3 < Q; q += 4) {
+            const float* pc0 = prev_cost + ((q + 0) << 2);
+            const float* pc1 = prev_cost + ((q + 1) << 2);
+            const float* pc2 = prev_cost + ((q + 2) << 2);
+            const float* pc3 = prev_cost + ((q + 3) << 2);
+            const float* u0_0 = lut0_t + (size_t((q + 0) << 2) << 2);
+            const float* u0_1 = lut0_t + (size_t((q + 1) << 2) << 2);
+            const float* u0_2 = lut0_t + (size_t((q + 2) << 2) << 2);
+            const float* u0_3 = lut0_t + (size_t((q + 3) << 2) << 2);
+            const float* u1_0 = lut1_t + (size_t((q + 0) << 2) << 2);
+            const float* u1_1 = lut1_t + (size_t((q + 1) << 2) << 2);
+            const float* u1_2 = lut1_t + (size_t((q + 2) << 2) << 2);
+            const float* u1_3 = lut1_t + (size_t((q + 3) << 2) << 2);
+
+            auto eval4 = [&](const float* pc, const float* u0p, const float* u1p, int low) {
+                float32x4_t c = vdupq_n_f32(pc[low]);
+                float32x4_t e0 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + low * 4));
+                c = vfmaq_f32(c, e0, e0);
+                if constexpr (Has1) {
+                    float32x4_t e1 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + low * 4));
+                    c = vfmaq_f32(c, e1, e1);
+                }
+                return c;
+            };
+
+            float32x4_t bc0 = eval4(pc0, u0_0, u1_0, 0);
+            float32x4_t bc1 = eval4(pc1, u0_1, u1_1, 0);
+            float32x4_t bc2 = eval4(pc2, u0_2, u1_2, 0);
+            float32x4_t bc3 = eval4(pc3, u0_3, u1_3, 0);
+            uint32x4_t bl0 = vdupq_n_u32(0), bl1 = vdupq_n_u32(0);
+            uint32x4_t bl2 = vdupq_n_u32(0), bl3 = vdupq_n_u32(0);
+
+            for (int low = 1; low < 4; ++low) {
+                uint32x4_t vlow = vdupq_n_u32(static_cast<uint32_t>(low));
+                float32x4_t c0 = eval4(pc0, u0_0, u1_0, low);
+                float32x4_t c1 = eval4(pc1, u0_1, u1_1, low);
+                float32x4_t c2 = eval4(pc2, u0_2, u1_2, low);
+                float32x4_t c3 = eval4(pc3, u0_3, u1_3, low);
+                bl0 = vbslq_u32(vcltq_f32(c0, bc0), vlow, bl0); bc0 = vminq_f32(bc0, c0);
+                bl1 = vbslq_u32(vcltq_f32(c1, bc1), vlow, bl1); bc1 = vminq_f32(bc1, c1);
+                bl2 = vbslq_u32(vcltq_f32(c2, bc2), vlow, bl2); bc2 = vminq_f32(bc2, c2);
+                bl3 = vbslq_u32(vcltq_f32(c3, bc3), vlow, bl3); bc3 = vminq_f32(bc3, c3);
+            }
+            float32x4x2_t t01 = vtrnq_f32(bc0, bc1);
+            float32x4x2_t t23 = vtrnq_f32(bc2, bc3);
+            vst1q_f32(cur_cost + 0 * Q + q, vcombine_f32(vget_low_f32(t01.val[0]), vget_low_f32(t23.val[0])));
+            vst1q_f32(cur_cost + 1 * Q + q, vcombine_f32(vget_low_f32(t01.val[1]), vget_low_f32(t23.val[1])));
+            vst1q_f32(cur_cost + 2 * Q + q, vcombine_f32(vget_high_f32(t01.val[0]), vget_high_f32(t23.val[0])));
+            vst1q_f32(cur_cost + 3 * Q + q, vcombine_f32(vget_high_f32(t01.val[1]), vget_high_f32(t23.val[1])));
+
+            alignas(16) uint32_t lb0[4], lb1[4], lb2[4], lb3[4];
+            vst1q_u32(lb0, bl0); vst1q_u32(lb1, bl1); vst1q_u32(lb2, bl2); vst1q_u32(lb3, bl3);
+            for (int b = 0; b < 4; ++b) {
+                uint8_t* dst_bp = bp + b * Q + q;
+                dst_bp[0] = static_cast<uint8_t>(lb0[b]);
+                dst_bp[1] = static_cast<uint8_t>(lb1[b]);
+                dst_bp[2] = static_cast<uint8_t>(lb2[b]);
+                dst_bp[3] = static_cast<uint8_t>(lb3[b]);
+            }
+        }
+        for (; q < Q; ++q) {
+            const float* pc = prev_cost + (q << 2);
+            const float* u0p = lut0_t + (size_t(q << 2) << 2);
+            const float* u1p = lut1_t + (size_t(q << 2) << 2);
+            float32x4_t bc = vdupq_n_f32(std::numeric_limits<float>::infinity());
+            uint32x4_t bl = vdupq_n_u32(0);
+            for (int low = 0; low < 4; ++low) {
+                float32x4_t c = vdupq_n_f32(pc[low]);
+                float32x4_t e0 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + low * 4));
+                c = vfmaq_f32(c, e0, e0);
+                if constexpr (Has1) {
+                    float32x4_t e1 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + low * 4));
+                    c = vfmaq_f32(c, e1, e1);
+                }
+                bl = vbslq_u32(vcltq_f32(c, bc), vdupq_n_u32(static_cast<uint32_t>(low)), bl);
+                bc = vminq_f32(bc, c);
+            }
+            alignas(16) float cb[4]; alignas(16) uint32_t lb[4];
+            vst1q_f32(cb, bc); vst1q_u32(lb, bl);
+            for (int b = 0; b < 4; ++b) {
+                cur_cost[b * Q + q] = cb[b];
+                bp[b * Q + q] = static_cast<uint8_t>(lb[b]);
+            }
+        }
+        return;
+    }
+
+    if (branch == 8) {
+        int q = 0;
+        for (; q + 1 < Q; q += 2) {
+            const float* pc0 = prev_cost + ((q + 0) << 3);
+            const float* pc1 = prev_cost + ((q + 1) << 3);
+            const float* u0_0 = lut0_t + (size_t((q + 0) << 3) << 3);
+            const float* u0_1 = lut0_t + (size_t((q + 1) << 3) << 3);
+            const float* u1_0 = lut1_t + (size_t((q + 0) << 3) << 3);
+            const float* u1_1 = lut1_t + (size_t((q + 1) << 3) << 3);
+
+            float32x4_t bc0a = vdupq_n_f32(std::numeric_limits<float>::infinity());
+            float32x4_t bc0b = bc0a, bc1a = bc0a, bc1b = bc0a;
+            uint32x4_t bl0a = vdupq_n_u32(0), bl0b = bl0a, bl1a = bl0a, bl1b = bl0a;
+
+            for (int low = 0; low < 8; ++low) {
+                uint32x4_t vlow = vdupq_n_u32(static_cast<uint32_t>(low));
+                float32x4_t p0 = vdupq_n_f32(pc0[low]);
+                float32x4_t p1 = vdupq_n_f32(pc1[low]);
+                const int off = low * 8;
+                float32x4_t e0a = vfmaq_f32(vnw0, va0, vld1q_f32(u0_0 + off));
+                float32x4_t e0b = vfmaq_f32(vnw0, va0, vld1q_f32(u0_0 + off + 4));
+                float32x4_t e1a = vfmaq_f32(vnw0, va0, vld1q_f32(u0_1 + off));
+                float32x4_t e1b = vfmaq_f32(vnw0, va0, vld1q_f32(u0_1 + off + 4));
+                float32x4_t c0a = vfmaq_f32(p0, e0a, e0a);
+                float32x4_t c0b = vfmaq_f32(p0, e0b, e0b);
+                float32x4_t c1a = vfmaq_f32(p1, e1a, e1a);
+                float32x4_t c1b = vfmaq_f32(p1, e1b, e1b);
+                if constexpr (Has1) {
+                    float32x4_t f0a = vfmaq_f32(vnw1, va1, vld1q_f32(u1_0 + off));
+                    float32x4_t f0b = vfmaq_f32(vnw1, va1, vld1q_f32(u1_0 + off + 4));
+                    float32x4_t f1a = vfmaq_f32(vnw1, va1, vld1q_f32(u1_1 + off));
+                    float32x4_t f1b = vfmaq_f32(vnw1, va1, vld1q_f32(u1_1 + off + 4));
+                    c0a = vfmaq_f32(c0a, f0a, f0a);
+                    c0b = vfmaq_f32(c0b, f0b, f0b);
+                    c1a = vfmaq_f32(c1a, f1a, f1a);
+                    c1b = vfmaq_f32(c1b, f1b, f1b);
+                }
+                bl0a = vbslq_u32(vcltq_f32(c0a, bc0a), vlow, bl0a); bc0a = vminq_f32(bc0a, c0a);
+                bl0b = vbslq_u32(vcltq_f32(c0b, bc0b), vlow, bl0b); bc0b = vminq_f32(bc0b, c0b);
+                bl1a = vbslq_u32(vcltq_f32(c1a, bc1a), vlow, bl1a); bc1a = vminq_f32(bc1a, c1a);
+                bl1b = vbslq_u32(vcltq_f32(c1b, bc1b), vlow, bl1b); bc1b = vminq_f32(bc1b, c1b);
+            }
+            alignas(16) float cb0[8], cb1[8];
+            alignas(16) uint32_t lb0[8], lb1[8];
+            vst1q_f32(cb0, bc0a); vst1q_f32(cb0 + 4, bc0b);
+            vst1q_f32(cb1, bc1a); vst1q_f32(cb1 + 4, bc1b);
+            vst1q_u32(lb0, bl0a); vst1q_u32(lb0 + 4, bl0b);
+            vst1q_u32(lb1, bl1a); vst1q_u32(lb1 + 4, bl1b);
+            for (int b = 0; b < 8; ++b) {
+                cur_cost[b * Q + q + 0] = cb0[b];
+                cur_cost[b * Q + q + 1] = cb1[b];
+                bp[b * Q + q + 0] = static_cast<uint8_t>(lb0[b]);
+                bp[b * Q + q + 1] = static_cast<uint8_t>(lb1[b]);
+            }
+        }
+        for (; q < Q; ++q) {
+            const float* pc = prev_cost + (q << 3);
+            const float* u0p = lut0_t + (size_t(q << 3) << 3);
+            const float* u1p = lut1_t + (size_t(q << 3) << 3);
+            float32x4_t bca = vdupq_n_f32(std::numeric_limits<float>::infinity()), bcb = bca;
+            uint32x4_t bla = vdupq_n_u32(0), blb = bla;
+            for (int low = 0; low < 8; ++low) {
+                uint32x4_t vlow = vdupq_n_u32(static_cast<uint32_t>(low));
+                float32x4_t p = vdupq_n_f32(pc[low]);
+                float32x4_t ea = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + low * 8));
+                float32x4_t eb = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + low * 8 + 4));
+                float32x4_t ca = vfmaq_f32(p, ea, ea), cb = vfmaq_f32(p, eb, eb);
+                if constexpr (Has1) {
+                    float32x4_t fa = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + low * 8));
+                    float32x4_t fb = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + low * 8 + 4));
+                    ca = vfmaq_f32(ca, fa, fa); cb = vfmaq_f32(cb, fb, fb);
+                }
+                bla = vbslq_u32(vcltq_f32(ca, bca), vlow, bla); bca = vminq_f32(bca, ca);
+                blb = vbslq_u32(vcltq_f32(cb, bcb), vlow, blb); bcb = vminq_f32(bcb, cb);
+            }
+            alignas(16) float cb[8]; alignas(16) uint32_t lb[8];
+            vst1q_f32(cb, bca); vst1q_f32(cb + 4, bcb);
+            vst1q_u32(lb, bla); vst1q_u32(lb + 4, blb);
+            for (int b = 0; b < 8; ++b) {
+                cur_cost[b * Q + q] = cb[b];
+                bp[b * Q + q] = static_cast<uint8_t>(lb[b]);
+            }
+        }
+        return;
+    }
+
+    for (int q = 0; q < Q; ++q) {
+        const int s_prev_base = q << k_bits;
+        const float* pc = prev_cost + s_prev_base;
+        const float* u0_q = lut0_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        const float* u1_q = lut1_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        for (int b0 = 0; b0 < branch; b0 += 16) {
+            float32x4_t bc0 = vdupq_n_f32(std::numeric_limits<float>::infinity());
+            float32x4_t bc1 = bc0, bc2 = bc0, bc3 = bc0;
+            uint32x4_t bl0 = vdupq_n_u32(0), bl1 = bl0, bl2 = bl0, bl3 = bl0;
+            for (int low = 0; low < branch; ++low) {
+                uint32x4_t vlow = vdupq_n_u32(static_cast<uint32_t>(low));
+                float32x4_t p = vdupq_n_f32(pc[low]);
+                const float* u0p = u0_q + static_cast<size_t>(low) * static_cast<size_t>(branch) + b0;
+                const float* u1p = u1_q + static_cast<size_t>(low) * static_cast<size_t>(branch) + b0;
+                float32x4_t e0 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + 0));
+                float32x4_t e1 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + 4));
+                float32x4_t e2 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + 8));
+                float32x4_t e3 = vfmaq_f32(vnw0, va0, vld1q_f32(u0p + 12));
+                float32x4_t c0 = vfmaq_f32(p, e0, e0);
+                float32x4_t c1 = vfmaq_f32(p, e1, e1);
+                float32x4_t c2 = vfmaq_f32(p, e2, e2);
+                float32x4_t c3 = vfmaq_f32(p, e3, e3);
+                if constexpr (Has1) {
+                    float32x4_t f0 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + 0));
+                    float32x4_t f1 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + 4));
+                    float32x4_t f2 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + 8));
+                    float32x4_t f3 = vfmaq_f32(vnw1, va1, vld1q_f32(u1p + 12));
+                    c0 = vfmaq_f32(c0, f0, f0);
+                    c1 = vfmaq_f32(c1, f1, f1);
+                    c2 = vfmaq_f32(c2, f2, f2);
+                    c3 = vfmaq_f32(c3, f3, f3);
+                }
+                bl0 = vbslq_u32(vcltq_f32(c0, bc0), vlow, bl0); bc0 = vminq_f32(bc0, c0);
+                bl1 = vbslq_u32(vcltq_f32(c1, bc1), vlow, bl1); bc1 = vminq_f32(bc1, c1);
+                bl2 = vbslq_u32(vcltq_f32(c2, bc2), vlow, bl2); bc2 = vminq_f32(bc2, c2);
+                bl3 = vbslq_u32(vcltq_f32(c3, bc3), vlow, bl3); bc3 = vminq_f32(bc3, c3);
+            }
+            alignas(16) float cb[16]; alignas(16) uint32_t lb[16];
+            vst1q_f32(cb + 0, bc0); vst1q_f32(cb + 4, bc1); vst1q_f32(cb + 8, bc2); vst1q_f32(cb + 12, bc3);
+            vst1q_u32(lb + 0, bl0); vst1q_u32(lb + 4, bl1); vst1q_u32(lb + 8, bl2); vst1q_u32(lb + 12, bl3);
+            for (int i = 0; i < 16; ++i) {
+                cur_cost[(b0 + i) * Q + q] = cb[i];
+                bp[(b0 + i) * Q + q] = static_cast<uint8_t>(lb[i]);
+            }
+        }
+    }
+#elif defined(KIRI_TRELLIS_AVX2)
+    const __m256 va0 = _mm256_set1_ps(a0);
+    const __m256 vnw0 = _mm256_set1_ps(nw0);
+    const __m256 va1 = _mm256_set1_ps(a1);
+    const __m256 vnw1 = _mm256_set1_ps(nw1);
+
+    if (branch == 4) {
+        const __m128 va0_4 = _mm_set1_ps(a0), vnw0_4 = _mm_set1_ps(nw0);
+        const __m128 va1_4 = _mm_set1_ps(a1), vnw1_4 = _mm_set1_ps(nw1);
+        for (int q = 0; q < Q; ++q) {
+            const float* pc = prev_cost + (q << 2);
+            const float* u0p = lut0_t + (size_t(q << 2) << 2);
+            const float* u1p = lut1_t + (size_t(q << 2) << 2);
+            __m128 bc = _mm_set1_ps(std::numeric_limits<float>::infinity());
+            __m128 bl = _mm_setzero_ps();
+            for (int low = 0; low < 4; ++low) {
+                __m128 c = _mm_set1_ps(pc[low]);
+                __m128 e0 = _mm_fmadd_ps(va0_4, _mm_loadu_ps(u0p + low * 4), vnw0_4);
+                c = _mm_fmadd_ps(e0, e0, c);
+                if constexpr (Has1) {
+                    __m128 e1 = _mm_fmadd_ps(va1_4, _mm_loadu_ps(u1p + low * 4), vnw1_4);
+                    c = _mm_fmadd_ps(e1, e1, c);
+                }
+                __m128 mask = _mm_cmplt_ps(c, bc);
+                bl = _mm_blendv_ps(bl, _mm_castsi128_ps(_mm_set1_epi32(low)), mask);
+                bc = _mm_min_ps(bc, c);
+            }
+            alignas(16) float cb[4]; alignas(16) int32_t lb[4];
+            _mm_store_ps(cb, bc);
+            _mm_store_si128(reinterpret_cast<__m128i*>(lb), _mm_castps_si128(bl));
+            for (int b = 0; b < 4; ++b) {
+                cur_cost[b * Q + q] = cb[b];
+                bp[b * Q + q] = static_cast<uint8_t>(lb[b]);
+            }
+        }
+        return;
+    }
+
+    if (branch == 8) {
+        int q = 0;
+        for (; q + 1 < Q; q += 2) {
+            const float* pc0 = prev_cost + ((q + 0) << 3);
+            const float* pc1 = prev_cost + ((q + 1) << 3);
+            const float* u0_0 = lut0_t + (size_t((q + 0) << 3) << 3);
+            const float* u0_1 = lut0_t + (size_t((q + 1) << 3) << 3);
+            const float* u1_0 = lut1_t + (size_t((q + 0) << 3) << 3);
+            const float* u1_1 = lut1_t + (size_t((q + 1) << 3) << 3);
+            __m256 bc0 = _mm256_set1_ps(std::numeric_limits<float>::infinity()), bc1 = bc0;
+            __m256 bl0 = _mm256_setzero_ps(), bl1 = bl0;
+            for (int low = 0; low < 8; ++low) {
+                __m256 vlow = _mm256_castsi256_ps(_mm256_set1_epi32(low));
+                __m256 c0 = _mm256_set1_ps(pc0[low]);
+                __m256 c1 = _mm256_set1_ps(pc1[low]);
+                __m256 e0 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(u0_0 + low * 8), vnw0);
+                __m256 e1 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(u0_1 + low * 8), vnw0);
+                c0 = _mm256_fmadd_ps(e0, e0, c0);
+                c1 = _mm256_fmadd_ps(e1, e1, c1);
+                if constexpr (Has1) {
+                    __m256 f0 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(u1_0 + low * 8), vnw1);
+                    __m256 f1 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(u1_1 + low * 8), vnw1);
+                    c0 = _mm256_fmadd_ps(f0, f0, c0);
+                    c1 = _mm256_fmadd_ps(f1, f1, c1);
+                }
+                __m256 m0 = _mm256_cmp_ps(c0, bc0, _CMP_LT_OQ);
+                __m256 m1 = _mm256_cmp_ps(c1, bc1, _CMP_LT_OQ);
+                bl0 = _mm256_blendv_ps(bl0, vlow, m0); bc0 = _mm256_min_ps(bc0, c0);
+                bl1 = _mm256_blendv_ps(bl1, vlow, m1); bc1 = _mm256_min_ps(bc1, c1);
+            }
+            alignas(32) float cb0[8], cb1[8]; alignas(32) int32_t lb0[8], lb1[8];
+            _mm256_store_ps(cb0, bc0); _mm256_store_ps(cb1, bc1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lb0), _mm256_castps_si256(bl0));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lb1), _mm256_castps_si256(bl1));
+            for (int b = 0; b < 8; ++b) {
+                cur_cost[b * Q + q + 0] = cb0[b]; cur_cost[b * Q + q + 1] = cb1[b];
+                bp[b * Q + q + 0] = static_cast<uint8_t>(lb0[b]); bp[b * Q + q + 1] = static_cast<uint8_t>(lb1[b]);
+            }
+        }
+        for (; q < Q; ++q) {
+            const float* pc = prev_cost + (q << 3);
+            const float* u0p = lut0_t + (size_t(q << 3) << 3);
+            const float* u1p = lut1_t + (size_t(q << 3) << 3);
+            __m256 bc = _mm256_set1_ps(std::numeric_limits<float>::infinity()), bl = _mm256_setzero_ps();
+            for (int low = 0; low < 8; ++low) {
+                __m256 c = _mm256_set1_ps(pc[low]);
+                __m256 e0 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(u0p + low * 8), vnw0);
+                c = _mm256_fmadd_ps(e0, e0, c);
+                if constexpr (Has1) {
+                    __m256 e1 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(u1p + low * 8), vnw1);
+                    c = _mm256_fmadd_ps(e1, e1, c);
+                }
+                __m256 m = _mm256_cmp_ps(c, bc, _CMP_LT_OQ);
+                bl = _mm256_blendv_ps(bl, _mm256_castsi256_ps(_mm256_set1_epi32(low)), m);
+                bc = _mm256_min_ps(bc, c);
+            }
+            alignas(32) float cb[8]; alignas(32) int32_t lb[8];
+            _mm256_store_ps(cb, bc);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lb), _mm256_castps_si256(bl));
+            for (int b = 0; b < 8; ++b) {
+                cur_cost[b * Q + q] = cb[b];
+                bp[b * Q + q] = static_cast<uint8_t>(lb[b]);
+            }
+        }
+        return;
+    }
+
+    for (int q = 0; q < Q; ++q) {
+        const int s_prev_base = q << k_bits;
+        const float* pc = prev_cost + s_prev_base;
+        const float* u0_q = lut0_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        const float* u1_q = lut1_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        for (int b0 = 0; b0 < branch; b0 += 16) {
+            __m256 bc0 = _mm256_set1_ps(std::numeric_limits<float>::infinity()), bc1 = bc0;
+            __m256 bl0 = _mm256_setzero_ps(), bl1 = bl0;
+            for (int low = 0; low < branch; ++low) {
+                __m256 vlow = _mm256_castsi256_ps(_mm256_set1_epi32(low));
+                __m256 p = _mm256_set1_ps(pc[low]);
+                const float* u0p = u0_q + static_cast<size_t>(low) * static_cast<size_t>(branch) + b0;
+                const float* u1p = u1_q + static_cast<size_t>(low) * static_cast<size_t>(branch) + b0;
+                __m256 e0 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(u0p), vnw0);
+                __m256 e1 = _mm256_fmadd_ps(va0, _mm256_loadu_ps(u0p + 8), vnw0);
+                __m256 c0 = _mm256_fmadd_ps(e0, e0, p);
+                __m256 c1 = _mm256_fmadd_ps(e1, e1, p);
+                if constexpr (Has1) {
+                    __m256 f0 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(u1p), vnw1);
+                    __m256 f1 = _mm256_fmadd_ps(va1, _mm256_loadu_ps(u1p + 8), vnw1);
+                    c0 = _mm256_fmadd_ps(f0, f0, c0);
+                    c1 = _mm256_fmadd_ps(f1, f1, c1);
+                }
+                bl0 = _mm256_blendv_ps(bl0, vlow, _mm256_cmp_ps(c0, bc0, _CMP_LT_OQ)); bc0 = _mm256_min_ps(bc0, c0);
+                bl1 = _mm256_blendv_ps(bl1, vlow, _mm256_cmp_ps(c1, bc1, _CMP_LT_OQ)); bc1 = _mm256_min_ps(bc1, c1);
+            }
+            alignas(32) float cb[16]; alignas(32) int32_t lb[16];
+            _mm256_store_ps(cb, bc0); _mm256_store_ps(cb + 8, bc1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lb), _mm256_castps_si256(bl0));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(lb + 8), _mm256_castps_si256(bl1));
+            for (int i = 0; i < 16; ++i) {
+                cur_cost[(b0 + i) * Q + q] = cb[i];
+                bp[(b0 + i) * Q + q] = static_cast<uint8_t>(lb[i]);
+            }
+        }
+    }
+#else
+    for (int q = 0; q < Q; ++q) {
+        const int s_prev_base = q << k_bits;
+        const float* pc = prev_cost + s_prev_base;
+        const float* u0_q = lut0_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        const float* u1_q = lut1_t + static_cast<size_t>(s_prev_base) * static_cast<size_t>(branch);
+        alignas(32) float bc[64];
+        alignas(32) uint8_t bl[64];
+        for (int b = 0; b < branch; ++b) {
+            bc[b] = std::numeric_limits<float>::infinity();
+            bl[b] = 0;
+        }
+        for (int low = 0; low < branch; ++low) {
+            const float p = pc[low];
+            const float* u0p = u0_q + static_cast<size_t>(low) * static_cast<size_t>(branch);
+            const float* u1p = u1_q + static_cast<size_t>(low) * static_cast<size_t>(branch);
+            for (int b = 0; b < branch; ++b) {
+                const float e0 = a0 * u0p[b] + nw0;
+                float c = p + e0 * e0;
+                if constexpr (Has1) {
+                    const float e1 = a1 * u1p[b] + nw1;
+                    c += e1 * e1;
+                }
+                if (c < bc[b]) {
+                    bc[b] = c;
+                    bl[b] = static_cast<uint8_t>(low);
+                }
+            }
+        }
+        for (int b = 0; b < branch; ++b) {
+            cur_cost[b * Q + q] = bc[b];
+            bp[b * Q + q] = bl[b];
+        }
+    }
+#endif
+}
+
 inline bool is_supported_L(int L) noexcept {
     return (L == 10 || L == 11 || L == 12 || L == 14);
 }
@@ -288,12 +732,28 @@ int kiri_cpu_trellis_col_obq_f64(
     const int branch = 1 << k_bits;
     const int lut_size = 1 << L;
 
-    // SoA LUT copy for sequential SIMD scans inside inner Viterbi loop.
+    // SoA LUT copy + b-contiguous transposed LUT (`lut_t[s_prev * branch + b] = lut[(b << state_bits) | s_prev]`)
     std::vector<float> lut0(static_cast<size_t>(lut_size));
     std::vector<float> lut1(static_cast<size_t>(lut_size));
     for (int w = 0; w < lut_size; ++w) {
         lut0[static_cast<size_t>(w)] = lut[2 * w + 0];
         lut1[static_cast<size_t>(w)] = lut[2 * w + 1];
+    }
+
+    const bool use_transposed_simd = (state_bits >= k_bits) && (branch >= 4) && (branch <= 64);
+    const int Q = use_transposed_simd ? (1 << (state_bits - k_bits)) : 0;
+    std::vector<float> lut0_t;
+    std::vector<float> lut1_t;
+    if (use_transposed_simd) {
+        lut0_t.resize(static_cast<size_t>(lut_size));
+        lut1_t.resize(static_cast<size_t>(lut_size));
+        for (int sp = 0; sp < num_states; ++sp) {
+            for (int b = 0; b < branch; ++b) {
+                const int w = (b << state_bits) | sp;
+                lut0_t[static_cast<size_t>(sp) * static_cast<size_t>(branch) + static_cast<size_t>(b)] = lut0[static_cast<size_t>(w)];
+                lut1_t[static_cast<size_t>(sp) * static_cast<size_t>(branch) + static_cast<size_t>(b)] = lut1[static_cast<size_t>(w)];
+            }
+        }
     }
 
     const int nt = resolve_num_threads(num_threads, n_tiles);
@@ -389,49 +849,71 @@ int kiri_cpu_trellis_col_obq_f64(
                     const float w1 = has1 ? static_cast<float>(w_tile[static_cast<size_t>(i1) * static_cast<size_t>(K) + static_cast<size_t>(k)]) : 0.0f;
 
                     uint8_t* bp = backptr.data() + static_cast<size_t>(t) * static_cast<size_t>(num_states);
-                    float step_min = inf;
-                    if (has1) {
-                        for (int s_next = 0; s_next < num_states; ++s_next) {
-                            const int w_base = s_next << k_bits;
-                            float best_c = inf;
-                            int best_low = 0;
-                            for (int low = 0; low < branch; ++low) {
-                                const int w = w_base | low;
-                                const float e0 = a0 * p_u0[w] - w0;
-                                const float e1 = a1 * p_u1[w] - w1;
-                                const float c = prev_cost[static_cast<size_t>(w & state_mask)] + e0 * e0 + e1 * e1;
-                                if (c < best_c) {
-                                    best_c = c;
-                                    best_low = low;
-                                }
+                    if (use_transposed_simd) {
+                        if (has1) {
+                            viterbi_step_transposed_simd<true>(
+                                prev_cost.data(), cur_cost.data(), bp,
+                                lut0_t.data(), lut1_t.data(),
+                                Q, branch, k_bits, a0, w0, a1, w1
+                            );
+                        } else {
+                            viterbi_step_transposed_simd<false>(
+                                prev_cost.data(), cur_cost.data(), bp,
+                                lut0_t.data(), lut1_t.data(),
+                                Q, branch, k_bits, a0, w0, a1, w1
+                            );
+                        }
+                        if ((t & 15) == 15) {
+                            float step_min = cur_cost[0];
+                            for (int s = 1; s < num_states; ++s) {
+                                if (cur_cost[static_cast<size_t>(s)] < step_min) step_min = cur_cost[static_cast<size_t>(s)];
                             }
-                            cur_cost[static_cast<size_t>(s_next)] = best_c;
-                            bp[s_next] = static_cast<uint8_t>(best_low);
-                            if (best_c < step_min) step_min = best_c;
+                            if (std::isfinite(step_min) && step_min > 0.0f) {
+                                for (int s = 0; s < num_states; ++s) cur_cost[static_cast<size_t>(s)] -= step_min;
+                            }
                         }
                     } else {
-                        for (int s_next = 0; s_next < num_states; ++s_next) {
-                            const int w_base = s_next << k_bits;
-                            float best_c = inf;
-                            int best_low = 0;
-                            for (int low = 0; low < branch; ++low) {
-                                const int w = w_base | low;
-                                const float e0 = a0 * p_u0[w] - w0;
-                                const float c = prev_cost[static_cast<size_t>(w & state_mask)] + e0 * e0;
-                                if (c < best_c) {
-                                    best_c = c;
-                                    best_low = low;
+                        float step_min = inf;
+                        if (has1) {
+                            for (int s_next = 0; s_next < num_states; ++s_next) {
+                                const int w_base = s_next << k_bits;
+                                float best_c = inf;
+                                int best_low = 0;
+                                for (int low = 0; low < branch; ++low) {
+                                    const int w = w_base | low;
+                                    const float e0 = a0 * p_u0[w] - w0;
+                                    const float e1 = a1 * p_u1[w] - w1;
+                                    const float c = prev_cost[static_cast<size_t>(w & state_mask)] + e0 * e0 + e1 * e1;
+                                    if (c < best_c) {
+                                        best_c = c;
+                                        best_low = low;
+                                    }
                                 }
+                                cur_cost[static_cast<size_t>(s_next)] = best_c;
+                                bp[s_next] = static_cast<uint8_t>(best_low);
+                                if (best_c < step_min) step_min = best_c;
                             }
-                            cur_cost[static_cast<size_t>(s_next)] = best_c;
-                            bp[s_next] = static_cast<uint8_t>(best_low);
-                            if (best_c < step_min) step_min = best_c;
+                        } else {
+                            for (int s_next = 0; s_next < num_states; ++s_next) {
+                                const int w_base = s_next << k_bits;
+                                float best_c = inf;
+                                int best_low = 0;
+                                for (int low = 0; low < branch; ++low) {
+                                    const int w = w_base | low;
+                                    const float e0 = a0 * p_u0[w] - w0;
+                                    const float c = prev_cost[static_cast<size_t>(w & state_mask)] + e0 * e0;
+                                    if (c < best_c) {
+                                        best_c = c;
+                                        best_low = low;
+                                    }
+                                }
+                                cur_cost[static_cast<size_t>(s_next)] = best_c;
+                                bp[s_next] = static_cast<uint8_t>(best_low);
+                                if (best_c < step_min) step_min = best_c;
+                            }
                         }
-                    }
-
-                    if (std::isfinite(step_min) && step_min > 0.0f) {
-                        for (int s = 0; s < num_states; ++s) {
-                            cur_cost[static_cast<size_t>(s)] -= step_min;
+                        if (std::isfinite(step_min) && step_min > 0.0f) {
+                            for (int s = 0; s < num_states; ++s) cur_cost[static_cast<size_t>(s)] -= step_min;
                         }
                     }
                     prev_cost.swap(cur_cost);
@@ -482,9 +964,28 @@ int kiri_cpu_trellis_col_obq_f64(
                         const double wh = u_col[static_cast<size_t>(r)] * s_row[static_cast<size_t>(r)];
                         e_col[static_cast<size_t>(r)] = (wh - w_cur) * l_kk;
                     }
-                    for (int r = 0; r < tile_rows; ++r) {
+                    // 4-row unrolled rank-1 OBQ update for L1 reuse of k_row[0..k-1]
+                    int r = 0;
+                    for (; r + 3 < tile_rows; r += 4) {
+                        const double er0 = e_col[static_cast<size_t>(r + 0)];
+                        const double er1 = e_col[static_cast<size_t>(r + 1)];
+                        const double er2 = e_col[static_cast<size_t>(r + 2)];
+                        const double er3 = e_col[static_cast<size_t>(r + 3)];
+                        double* __restrict__ wr0 = w_tile.data() + static_cast<size_t>(r + 0) * static_cast<size_t>(K);
+                        double* __restrict__ wr1 = w_tile.data() + static_cast<size_t>(r + 1) * static_cast<size_t>(K);
+                        double* __restrict__ wr2 = w_tile.data() + static_cast<size_t>(r + 2) * static_cast<size_t>(K);
+                        double* __restrict__ wr3 = w_tile.data() + static_cast<size_t>(r + 3) * static_cast<size_t>(K);
+                        for (int j = 0; j < k; ++j) {
+                            const double kj = k_row[j];
+                            wr0[j] += er0 * kj;
+                            wr1[j] += er1 * kj;
+                            wr2[j] += er2 * kj;
+                            wr3[j] += er3 * kj;
+                        }
+                    }
+                    for (; r < tile_rows; ++r) {
                         const double er = e_col[static_cast<size_t>(r)];
-                        double* wr = w_tile.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
+                        double* __restrict__ wr = w_tile.data() + static_cast<size_t>(r) * static_cast<size_t>(K);
                         for (int j = 0; j < k; ++j) {
                             wr[j] += er * k_row[j];
                         }

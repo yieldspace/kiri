@@ -13,7 +13,6 @@ from kiri.roofline import (
     get_hardware_profile,
     hw_break_even_rank,
     linear_roofline_latency_us,
-    profile_hardware_kernels,
     site_option_cost,
 )
 from kiri.sites import BranchSite, HeadSite, NeuronSite, SubspaceSite, VocabSite
@@ -143,10 +142,12 @@ def test_site_option_cost_all_sites_and_metrics():
         site_option_cost(n_site, 64, 16, prof, cost_metric="invalid_metric")
 
 
-def test_profile_hardware_kernels_cpu():
-    prof = profile_hardware_kernels(device="cpu", iters=5)
-    assert isinstance(prof, HardwareProfile)
-    assert prof.name.startswith("live_cpu")
-    assert prof.peak_flops_fp16 > 0
-    assert prof.mem_bandwidth_bps > 0
-    assert prof.launch_overhead_us > 0
+def test_calibrate_target_cpu():
+    from kiri.optimizer import calibrate_target
+
+    prof = calibrate_target(device="cpu", quick=True)
+    assert isinstance(prof, dict)
+    assert prof["name"]
+    assert prof["peak_flops_fp16"] > 0
+    assert prof["mem_bandwidth_bps"] > 0
+    assert prof["launch_overhead_us"] > 0

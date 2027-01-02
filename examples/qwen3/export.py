@@ -1,4 +1,4 @@
-"""Multi-Function Graph IR v2 exporter for Qwen3ForCausalLM (`kiri_graph.json` + `model.safetensors`).
+"""Multi-Function Graph IR exporter for Qwen3ForCausalLM (`kiri_graph.json` + `model.safetensors`).
 
 Exports a single `decode_step` function handling BOTH arbitrary-length Prefill (`S >= 1, pos_offset = 0`)
 and 1-token Autoregressive Decode (`S = 1, pos_offset = cur_len`) with:
@@ -213,12 +213,12 @@ def verify_qwen3_bundle(
     max_new_tokens: int = 8,
     device: str = "auto",
 ) -> Dict[str, Any]:
-    """Verify exported Qwen3 v2 bundle via `kiri_runtime.BundleSession` against PyTorch."""
+    """Verify exported Qwen3 v2 bundle via `kiri_runtime.Session` against PyTorch."""
     kr = import_kiri_runtime()
     cpu_m = model.to("cpu").eval()
     ref_tokens = generate_qwen3_greedy(cpu_m, prompt_ids, max_new_tokens=max_new_tokens)
 
-    with kr.BundleSession.load(Path(bundle_dir) / "kiri_graph.json", device=device) as sess:
+    with kr.Session.load(Path(bundle_dir) / "kiri_graph.json", device=device) as sess:
         inp_arr = np.asarray([list(prompt_ids)], dtype=np.int64)
         out = sess.run_pipeline(
             {"input_ids": inp_arr},

@@ -75,6 +75,44 @@ int kiri_cpu_e8_group_scale_f64(
 void kiri_cpu_quant_set_num_threads(int n);
 int kiri_cpu_quant_get_num_threads();
 
+int kiri_cpu_trellis_build_lut(int L, int mode, uint32_t seed, float* out_lut);
+
+int kiri_cpu_trellis_col_obq_f64(
+    const double* w_in,
+    const double* L_diag,
+    const double* K_mat,
+    const double* g_diag,
+    const int* col_perm,
+    const float* lut,
+    int n_out,
+    int K,
+    int L,
+    int k_bits,
+    int tile_n,
+    int group_size,
+    double rd_scale,
+    double* out_scales,
+    uint8_t* out_codes_packed,
+    double* out_u,
+    int num_threads
+);
+
+int kiri_cpu_trellis_col_decode_f32(
+    const uint8_t* codes_packed,
+    const void* scales,
+    const uint16_t* scale_row,
+    const float* lut,
+    int n_out,
+    int K,
+    int L,
+    int k_bits,
+    int tile_n,
+    int group_size,
+    int scale_mode,
+    float* out_w,
+    int num_threads
+);
+
 } // extern "C"
 
 namespace kiri::compiler {
@@ -90,6 +128,11 @@ enum class QuantMode {
     E8_2p0, // k=4
     E8_2p5, // k=5
     E8_3p0, // k=6
+    Trellis_1p0, // k_bits=2
+    Trellis_1p5, // k_bits=3
+    Trellis_2p0, // k_bits=4
+    Trellis_2p5, // k_bits=5
+    Trellis_3p0, // k_bits=6
     Auto,
 };
 
@@ -98,6 +141,7 @@ struct QuantizedArtifact {
     std::map<std::string, WeightTensor> tensors;
     std::vector<std::pair<std::string, int64_t>> int_attrs;
     std::vector<std::pair<std::string, bool>> bool_attrs;
+    std::vector<std::pair<std::string, std::string>> str_attrs;
     double distortion = 0.0;
     size_t weight_bytes = 0;
 };

@@ -1,7 +1,7 @@
 """Model-aware inference runners for `kiri-runtime` Graph IR bundles (`kiri run`).
 
 Dispatches automatically based on bundle `pipeline`, `metadata`, and `functions`:
-    - `llm`    : Autoregressive text generation & interactive chat (`BundleSession.generate`)
+    - `llm`    : Autoregressive text generation & interactive chat (`Session.generate`)
     - `asr`    : Speech recognition from audio files (streaming transducer / TDT / enc-dec)
     - `tts`    : Speech synthesis to WAV (RF-DiT + DACVAE / neural TTS)
     - `tensor` : Generic single-function tensor invocation for any Graph IR bundle
@@ -35,21 +35,9 @@ __all__ = [
     "load_bundle_doc",
 ]
 
-IR_TO_NP_DTYPE: Dict[str, Any] = {
-    "f32": np.float32,
-    "float32": np.float32,
-    "f16": np.float16,
-    "float16": np.float16,
-    "i8": np.int8,
-    "int8": np.int8,
-    "u8": np.uint8,
-    "uint8": np.uint8,
-    "i32": np.int32,
-    "int32": np.int32,
-    "i64": np.int64,
-    "int64": np.int64,
-}
-_IR_TO_NP_DTYPE = IR_TO_NP_DTYPE
+from kiri_runtime.ir.session import _IR_TO_NP_DTYPE
+
+IR_TO_NP_DTYPE: Dict[str, Any] = _IR_TO_NP_DTYPE
 
 
 def is_graph_bundle(path: Union[str, Path]) -> bool:
@@ -82,7 +70,7 @@ def detect_bundle_task(graph_doc: Mapping[str, Any], bundle_dir: Optional[Union[
     _ = bundle_dir
     pipe = graph_doc.get("pipeline") if isinstance(graph_doc.get("pipeline"), Mapping) else {}
     meta = graph_doc.get("metadata") if isinstance(graph_doc.get("metadata"), Mapping) else {}
-    fns = set((graph_doc.get("functions") or {}).keys()) if isinstance(graph_doc.get("functions"), Mapping) else {"main"}
+    fns = set((graph_doc.get("functions") or {}).keys())
 
     explicit = str(meta.get("task", "")).strip().lower()
     if explicit in ("llm", "asr", "tts", "tensor"):
@@ -454,7 +442,7 @@ class ASRRunner(BundleRunner):
 
 
 # ---------------------------------------------------------------------------
-# 3. TTS Runner (RF-DiT + DACVAE / neural TTS via pure BundleSession + NumPy)
+# 3. TTS Runner (RF-DiT + DACVAE / neural TTS via pure Session + NumPy)
 # ---------------------------------------------------------------------------
 
 

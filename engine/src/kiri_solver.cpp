@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <tuple>
 
 namespace kiri::compiler {
 
@@ -87,6 +88,7 @@ std::string GlobalSolution::to_json(bool pretty) const {
     json_set(root, "total_bytes", make_json_double(total_bytes));
     json_set(root, "total_distortion", make_json_double(total_distortion));
     json_set(root, "lagrange_mu", make_json_double(lagrange_mu));
+    json_set(root, "lower_bound", make_json_double(lower_bound));
     json_set(root, "duality_gap", make_json_double(duality_gap));
     json_set(root, "feasible", make_json_bool(feasible));
     return json_stringify(root, pretty);
@@ -239,52 +241,146 @@ std::expected<GlobalSolution, std::string> solve_global_rd(
         }
     } else {
         // Budget mode: minimize distortion subject to total_cost <= budget_cost.
-        double budget = (cfg.budget_cost > 0.0) ? cfg.budget_cost : max_total_cost;
-        if (budget < min_total_cost - 1e-12) {
+        const double budget = (cfg.strict_zero_budget || cfg.budget_cost > 0.0) ? cfg.budget_cost : max_total_cost;
+        const double tol = cfg.exact_int_cost
+            ? 0.0
+            : 1e-9 * std::max({1.0, std::abs(budget), std::abs(min_total_cost)});
+
+        auto eval_mu_dual = [&](double mu) -> std::tuple<std::vector<size_t>, double, double> {
+            auto ch = pick_for_mu(mu);
+            double c = 0.0, dual_sum = 0.0;
+            for (size_t i = 0; i < n_sites; ++i) {
+                c += pareto_all[i][ch[i]].cost;
+                dual_sum += pareto_all[i][ch[i]].w_dist + mu * pareto_all[i][ch[i]].cost;
+            }
+            return {std::move(ch), c, dual_sum - mu * budget};
+        };
+
+        if (budget < min_total_cost - tol) {
             chosen.assign(n_sites, 0);
+            final_mu = std::numeric_limits<double>::infinity();
             feasible = false;
-        } else if (budget >= max_total_cost) {
+            dual_lb = max_total_dist;
+        } else if (budget >= max_total_cost - tol) {
             chosen.resize(n_sites);
             for (size_t i = 0; i < n_sites; ++i) chosen[i] = pareto_all[i].size() - 1;
             final_mu = 0.0;
+            dual_lb = min_total_dist;
         } else {
-            double lo = mu_lo, hi = mu_hi;
-            for (int it = 0; it < cfg.max_bisect_iters; ++it) {
-                double mid = 0.5 * (lo + hi);
-                auto ch = pick_for_mu(mid);
-                auto [c, _d] = eval_choice(ch);
-                if (c <= budget) hi = mid;
-                else lo = mid;
+            auto [sel0, tot0, g0] = eval_mu_dual(0.0);
+            double best_lb = g0;
+            if (tot0 <= budget + tol) {
+                chosen = std::move(sel0);
+                final_mu = 0.0;
+            } else {
+                double lo = mu_lo, hi = mu_hi;
+                auto [sel_hi, tot_hi, g_hi] = eval_mu_dual(hi);
+                while (tot_hi > budget + tol && hi < 1e30) {
+                    hi *= 4.0;
+                    std::tie(sel_hi, tot_hi, g_hi) = eval_mu_dual(hi);
+                }
+                best_lb = std::max(best_lb, g_hi);
+                chosen = std::move(sel_hi);
+                for (int it = 0; it < cfg.max_bisect_iters; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    auto [cand, tot_c, g_mid] = eval_mu_dual(mid);
+                    if (g_mid > best_lb) best_lb = g_mid;
+                    if (tot_c > budget + tol) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                        chosen = std::move(cand);
+                    }
+                    if (hi - lo <= 1e-15 * std::max(1.0, hi)) break;
+                }
+                final_mu = hi;
             }
-            final_mu = hi;
-            chosen = pick_for_mu(hi);
-        }
-        auto [tot_c, tot_d] = eval_choice(chosen);
-        dual_lb = tot_d + final_mu * (tot_c - budget);
+            dual_lb = best_lb;
 
-        // Local coordinate refinement to spend remaining budget slack maximally reducing distortion.
-        if (cfg.refine_local && feasible) {
-            while (true) {
-                bool improved = false;
-                double best_dd = 0.0;
-                size_t bi = 0, bj = 0;
-                for (size_t i = 0; i < n_sites; ++i) {
-                    size_t cur = chosen[i];
-                    for (size_t j = cur + 1; j < pareto_all[i].size(); ++j) {
-                        double nc = tot_c + (pareto_all[i][j].cost - pareto_all[i][cur].cost);
-                        double dd = pareto_all[i][cur].w_dist - pareto_all[i][j].w_dist;
-                        if (nc <= budget + 1e-12 && dd > best_dd + 1e-15) {
-                            best_dd = dd;
-                            bi = i;
-                            bj = j;
-                            improved = true;
+            // Local coordinate refinement to spend remaining budget slack maximally reducing distortion.
+            if (cfg.refine_local && feasible) {
+                auto [tot_c, tot_d] = eval_choice(chosen);
+                // Stage 1: Greedy upward fill ranked by best efficiency (-dd / dc)
+                while (true) {
+                    bool improved = false;
+                    double best_gain = 0.0;
+                    size_t bi = 0, bj = 0;
+                    for (size_t i = 0; i < n_sites; ++i) {
+                        size_t cur = chosen[i];
+                        double c_cur = pareto_all[i][cur].cost;
+                        double d_cur = pareto_all[i][cur].w_dist;
+                        for (size_t j = cur + 1; j < pareto_all[i].size(); ++j) {
+                            double dc = pareto_all[i][j].cost - c_cur;
+                            if (dc <= 0.0 || tot_c + dc > budget + tol) continue;
+                            double dd = d_cur - pareto_all[i][j].w_dist;
+                            if (dd <= 0.0) continue;
+                            double gain = dd / dc;
+                            if (gain > best_gain) {
+                                best_gain = gain;
+                                bi = i;
+                                bj = j;
+                                improved = true;
+                            }
                         }
                     }
+                    if (!improved) break;
+                    tot_c += pareto_all[bi][bj].cost - pareto_all[bi][chosen[bi]].cost;
+                    tot_d += pareto_all[bi][bj].w_dist - pareto_all[bi][chosen[bi]].w_dist;
+                    chosen[bi] = bj;
                 }
-                if (!improved) break;
-                tot_c += pareto_all[bi][bj].cost - pareto_all[bi][chosen[bi]].cost;
-                tot_d -= best_dd;
-                chosen[bi] = bj;
+
+                // Stage 2: Bounded 1-for-1 swap repair across ALL Pareto points
+                if (cfg.enable_swap_repair && n_sites >= 2) {
+                    size_t total_opts = 0;
+                    for (const auto& p : pareto_all) total_opts += p.size();
+                    const bool full_win = (total_opts <= 1200);
+                    const size_t win = 8;
+                    for (int iter = 0; iter < cfg.max_swap_iters; ++iter) {
+                        bool improved = false;
+                        double best_dd = -1e-12;
+                        size_t best_a = 0, best_na = 0, best_b = 0, best_nb = 0;
+                        for (size_t a = 0; a < n_sites; ++a) {
+                            size_t ca = chosen[a];
+                            if (ca == 0) continue;
+                            double c_a = pareto_all[a][ca].cost;
+                            double d_a = pareto_all[a][ca].w_dist;
+                            size_t a_start = full_win ? 0 : (ca > win ? ca - win : 0);
+                            for (size_t dn_a = a_start; dn_a < ca; ++dn_a) {
+                                double freed = c_a - pareto_all[a][dn_a].cost;
+                                double loss_a = pareto_all[a][dn_a].w_dist - d_a;
+                                double slack = (budget - tot_c) + freed;
+                                for (size_t b = 0; b < n_sites; ++b) {
+                                    if (a == b) continue;
+                                    size_t cb = chosen[b];
+                                    if (cb + 1 >= pareto_all[b].size()) continue;
+                                    double c_b = pareto_all[b][cb].cost;
+                                    double d_b = pareto_all[b][cb].w_dist;
+                                    size_t b_end = full_win
+                                        ? pareto_all[b].size()
+                                        : std::min(pareto_all[b].size(), cb + 1 + win);
+                                    for (size_t up_b = cb + 1; up_b < b_end; ++up_b) {
+                                        double need = pareto_all[b][up_b].cost - c_b;
+                                        if (need > slack + tol) break; // Pareto costs strictly increase
+                                        double gain_b = pareto_all[b][up_b].w_dist - d_b; // negative
+                                        double net_dd = loss_a + gain_b;
+                                        if (net_dd < best_dd) {
+                                            best_dd = net_dd;
+                                            best_a = a; best_na = dn_a;
+                                            best_b = b; best_nb = up_b;
+                                            improved = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!improved) break;
+                        tot_c += (pareto_all[best_a][best_na].cost - pareto_all[best_a][chosen[best_a]].cost)
+                               + (pareto_all[best_b][best_nb].cost - pareto_all[best_b][chosen[best_b]].cost);
+                        tot_d += best_dd;
+                        chosen[best_a] = best_na;
+                        chosen[best_b] = best_nb;
+                    }
+                }
             }
         }
     }
@@ -301,8 +397,13 @@ std::expected<GlobalSolution, std::string> solve_global_rd(
         sol.total_bytes += opt.cost_bytes;
         sol.total_distortion += pareto_all[i][chosen[i]].w_dist;
     }
-    if (!distortion_mode && feasible) {
-        sol.duality_gap = std::max(0.0, sol.total_distortion - dual_lb);
+    if (!distortion_mode) {
+        if (dual_lb > sol.total_distortion &&
+            (dual_lb - sol.total_distortion) <= 1e-9 * std::max(1.0, std::abs(sol.total_distortion))) {
+            dual_lb = sol.total_distortion;
+        }
+        sol.lower_bound = dual_lb;
+        sol.duality_gap = feasible ? std::max(0.0, sol.total_distortion - dual_lb) : 0.0;
     }
     return sol;
 }
@@ -327,7 +428,11 @@ std::expected<std::string, std::string> solve_global_rd_json(
     cfg.budget_cost = root.get_double("budget_cost", 0.0);
     cfg.max_distortion = root.get_double("max_distortion", -1.0);
     cfg.refine_local = root.get_bool("refine_local", true);
+    cfg.enable_swap_repair = root.get_bool("enable_swap_repair", true);
+    cfg.max_swap_iters = static_cast<int>(root.get_int("max_swap_iters", 200));
     cfg.max_bisect_iters = static_cast<int>(root.get_int("max_bisect_iters", 80));
+    cfg.exact_int_cost = root.get_bool("exact_int_cost", false);
+    cfg.strict_zero_budget = root.get_bool("strict_zero_budget", false);
 
     const auto* sites_v = root.find("sites");
     if (!sites_v || !sites_v->is_array()) {

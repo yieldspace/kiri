@@ -28,6 +28,7 @@ from kiri_runtime.layers.structural import (
     VocabRemapWrapper,
     get_module_by_path,
     get_parent_and_attr,
+    module_physical_bytes,
     set_module_by_path,
 )
 
@@ -344,15 +345,5 @@ def count_parameters(model: nn.Module) -> int:
 
 
 def physical_size_bytes(model: nn.Module) -> int:
-    """Count exact bytes occupied by unique model parameters and buffers."""
-    seen = set()
-    total = 0
-    for p in model.parameters():
-        if p.data_ptr() not in seen:
-            seen.add(p.data_ptr())
-            total += int(p.numel()) * p.element_size()
-    for b in model.buffers():
-        if b.data_ptr() not in seen:
-            seen.add(b.data_ptr())
-            total += int(b.numel()) * b.element_size()
-    return total
+    """Count exact bytes occupied by unique underlying parameter and buffer storages."""
+    return module_physical_bytes(model)

@@ -42,7 +42,11 @@ struct SolverConfig {
     double budget_cost = 0.0;
     double max_distortion = -1.0;
     bool refine_local = true;
+    bool enable_swap_repair = true;
+    int max_swap_iters = 200;
     int max_bisect_iters = 80;
+    bool exact_int_cost = false;
+    bool strict_zero_budget = false;
 };
 
 struct GlobalSolution {
@@ -53,6 +57,7 @@ struct GlobalSolution {
     double total_bytes = 0.0;
     double total_distortion = 0.0;
     double lagrange_mu = 0.0;
+    double lower_bound = 0.0;
     double duality_gap = 0.0;
     bool feasible = true;
 

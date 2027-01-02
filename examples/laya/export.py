@@ -1,4 +1,4 @@
-"""Graph IR v2 exporter & verifier for `convaiinnovations/laya-typed-decisions`.
+"""Graph IR exporter & verifier for `convaiinnovations/laya-typed-decisions`.
 
 Exports two functions into a single `kiri_graph.json` + `model.safetensors` bundle:
   - `decide`: `(input_ids, full_bias, slide_bias, qtype, marker_idx) -> (option_logits, pooled_cls)`
@@ -311,7 +311,7 @@ def verify_laya_bundle(
     max_logit_err = 0.0
     max_act_err = 0.0
 
-    with kr.BundleSession.load(Path(bundle_dir) / "kiri_graph.json", device=device) as sess:
+    with kr.Session.load(Path(bundle_dir) / "kiri_graph.json", device=device) as sess:
         for name, state, q in cases:
             if tokenizer is not None:
                 ids, markers = build_laya_sequence(
